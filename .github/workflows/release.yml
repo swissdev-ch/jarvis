@@ -1,0 +1,74 @@
+name: CI & Windows Multi-Arch Release (x64 + ARM64)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-test:
+    name: Test & Strict Clippy (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Run strict clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  build-installers:
+    name: Build Windows Installer (${{ matrix.arch }})
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Build Release & Inno Setup Installer (${{ matrix.arch }})
+        shell: pwsh
+        run: .\scripts\build-release.ps1 -Arch ${{ matrix.arch }}
+      - name: Upload Installer & Portable Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-win-${{ matrix.arch }}
+          path: |
+            dist/JARVIS-Setup-*-win-${{ matrix.arch }}.exe
+            dist/JARVIS-*-win-${{ matrix.arch }}-portable.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-installers
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

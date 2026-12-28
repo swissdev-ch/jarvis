@@ -1,0 +1,26 @@
+# Rust / Cargo
+/target/
+/dist/
+**/*.rs.bk
+Cargo.lock
+
+# Local secrets, keys, encrypted DBs & runtime state
+.env
+.env.*
+*.key
+*.pem
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/data/
+/logs/
+/models/
+/cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

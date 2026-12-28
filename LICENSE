@@ -1,0 +1,47 @@
+SOURCE-AVAILABLE PERSONAL USE & NO-REDISTRIBUTION LICENSE
+Version 1.1
+
+Copyright (c) 2026 SwissDev (swissdev.ch@gmail.com). All Rights Reserved.
+
+NOTE: This is a public Source-Available license (NOT an OSI-approved open-source
+license). This text is provided as a practical baseline and does not constitute
+formal legal advice; consult qualified legal counsel for legally audited terms.
+
+1. PERMITTED PERSONAL USE & PRIVATE MODIFICATION
+Subject to the conditions of this License, the Copyright Holder grants you a
+limited, revocable, non-exclusive, non-transferable right to:
+  (a) View, download, compile, and run the Software for your own personal,
+      private, non-commercial use; and
+  (b) Modify the source code privately on your own devices solely for your own
+      personal, non-commercial use.
+
+2. STRICT PROHIBITIONS (NO REPUBLISHING, NO COMMERCIAL USE)
+You may NOT, directly or indirectly:
+  (a) Republish, redistribute, upload, host, mirror, or share modified or
+      unmodified copies, forks, binaries, installers, or derivative works of
+      the Software to any third party or public/private platform;
+  (b) Reuse, extract, or incorporate any portion of the source code, shaders,
+      icons, or architecture assets into another published software project;
+  (c) Use the Software or any private modification of it for any commercial
+      purpose, paid service, business operation, or monetized offering;
+  (d) Remove or obscure any copyright, trademark, or license notices.
+
+3. CONTRIBUTIONS & FEEDBACK
+You may open issues, report bugs, or submit pull requests to the official
+upstream repository (https://github.com/swissdev-ch/jarvis). By submitting a
+pull request, you agree that all rights to accepted contributions vest in the
+Copyright Holder under this License.
+
+4. THIRD-PARTY COMPONENTS
+This Software incorporates third-party libraries licensed under permissive
+licenses (MIT, Apache-2.0, BSD-2/3-Clause, ISC, Zlib). See THIRD_PARTY_NOTICES.md.
+
+5. DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+Contact: swissdev.ch@gmail.com

@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/security",
+    "crates/inference",
+    "crates/memory",
+    "crates/tools-pc",
+    "crates/research",
+    "crates/audio-io",
+    "crates/daemon",
+    "crates/hud-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license-file = "LICENSE"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "warn"
+unimplemented = "deny"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+cpal = "0.15"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
+egui = "0.31"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "stream"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sysinfo = "0.33"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "signal", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tts = { version = "0.26", default-features = false }
+url = "2.5"
+uuid = { version = "1.12", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+jarvis-core = { path = "crates/core" }
+jarvis-security = { path = "crates/security" }
+jarvis-inference = { path = "crates/inference" }
+jarvis-memory = { path = "crates/memory" }
+jarvis-tools-pc = { path = "crates/tools-pc" }
+jarvis-research = { path = "crates/research" }
+jarvis-audio-io = { path = "crates/audio-io" }
