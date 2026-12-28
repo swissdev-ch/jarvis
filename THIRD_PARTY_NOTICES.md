@@ -10,6 +10,7 @@ copyleft-free permissive licenses via `deny.toml` (`cargo-deny`).
   `zeroize`, `async-trait`, `sysinfo`, `base64`, `image`, `webbrowser` — Dual-licensed under MIT / Apache-2.0.
 - `egui` & `eframe` / `wgpu` — Dual-licensed under MIT / Apache-2.0.
 - `enigo` (MIT) & `xcap` (Apache-2.0) — Local desktop input automation and screen capture.
+- `wry` (MIT / Apache-2.0) & `tao` (Apache-2.0) — Isolated WebView2 OLED Live-Coding Holo-Canvas sandbox (`jarvis-holo-canvas`).
 - `chacha20poly1305` (MIT / Apache-2.0) & `rusqlite` bundled SQLite (MIT / Public Domain).
 
 ## Local Voice & Inference Binaries (Downloaded Optionally by User)

@@ -19,9 +19,9 @@ use jarvis_audio_io::{
 };
 use jarvis_core::{
     ApprovalDecision, ApprovalRequest, AssistantState, ByokConfigView, ByokProviderPreset,
-    DynamicVisualScene, HoloWindowKind, IpcEvent, IpcRequest, LanGpuConfigView, MemoryItemView,
-    NetworkMode, ResearchResultView, RiskClass, SensitivityLabel, TaintSource, TaintState,
-    TelemetrySnapshot,
+    DynamicVisualScene, HoloWindowKind, IpcEvent, IpcRequest, LanGpuConfigView, LiveCanvasPayload,
+    MemoryItemView, NetworkMode, ResearchResultView, RiskClass, SensitivityLabel, TaintSource,
+    TaintState, TelemetrySnapshot,
 };
 use jarvis_inference::{
     ByokCloudProvider, ChatMessage, InferenceProvider, InferenceRequest, LanEndpoint,
@@ -49,6 +49,11 @@ use crate::actions::{
     LlmDirective, build_news_visual, detect_browser_intent, detect_desktop_control_intent,
     detect_live_news_query, detect_screen_vision_intent, extract_llm_directives, strip_think_tags,
 };
+use crate::live_canvas::{
+    LIVE_CANVAS_SYSTEM_PROMPT, LIVE_CANVAS_UPDATE_SYSTEM_PROMPT, LiveCanvasIntent,
+    build_interactive_osm_map_html, derive_canvas_title, detect_live_canvas_intent,
+    extract_and_sanitize_canvas_html,
+};
 
 pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434";
 pub const VAULT_CIPHER_LABEL: &str = "XChaCha20-Poly1305 + SQLite FTS5 (WinCred)";
@@ -61,9 +66,10 @@ You are J.A.R.V.I.S., a calm, concise, local-first technical AI assistant (inspi
 Respond directly in the user's language (German or English). Use no emojis and no filler. \
 Remember previous turns in this conversation carefully. \
 You can trigger real HUD actions by placing ONE directive tag on its own line at the very end of your reply when helpful:
-- Open a real map: [[OPEN_MAP:CityName]]
+- Live-code ANY custom animated/interactive HTML5 Canvas/SVG/3D visualization, simulation, diagram, calculator, physics scene, or UI in a brand-new sandboxed OLED window: [[LIVE_CANVAS:<detailed visual specification>]]
+- Open a real interactive map: [[OPEN_MAP:CityName]]
 - Open a website in the browser (operator approves): [[OPEN_BROWSER:https://example.com]]
-- Project a custom animated OLED visual window with charts/orbits/bullets: [[VISUAL:{\"title\":\"...\",\"subtitle\":\"...\",\"summary\":\"...\",\"bars\":[{\"label\":\"A\",\"value\":80,\"max_value\":100,\"unit\":\"%\"}],\"orbits\":[{\"label\":\"CORE\",\"radius_norm\":0.5,\"speed\":0.8,\"amber\":false}],\"bullets\":[\"point 1\"],\"browser_url\":null}]]
+- Project a quick structured OLED telemetry briefing: [[VISUAL:{\"title\":\"...\",\"subtitle\":\"...\",\"summary\":\"...\",\"bars\":[{\"label\":\"A\",\"value\":80,\"max_value\":100,\"unit\":\"%\"}],\"orbits\":[{\"label\":\"CORE\",\"radius_norm\":0.5,\"speed\":0.8,\"amber\":false}],\"bullets\":[\"point 1\"],\"browser_url\":null}]]
 - Control the laptop (always requires HUD approval): [[PC_ACTION:{\"LaunchApp\":{\"app_id\":\"calc\"}}]] or [[PC_ACTION:{\"KeyCombo\":{\"combo\":\"vol_up\"}}]]
 Never claim you executed an action unless it was actually approved.";
 
@@ -136,6 +142,13 @@ struct PendingApproval {
     action: PendingActionKind,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveLiveCanvas {
+    canvas_id: String,
+    title: String,
+    html: String,
+}
+
 struct DaemonInner {
     state: AssistantState,
     network_mode: NetworkMode,
@@ -155,6 +168,7 @@ struct DaemonInner {
     lan_gpu_meta: PersistedLanGpuMeta,
     lan_gpu_reachable: bool,
     active_backend_label: String,
+    active_live_canvas: Option<ActiveLiveCanvas>,
     history: Vec<ChatMessage>,
 }
 
@@ -321,6 +335,7 @@ impl DaemonEngine {
                 lan_gpu_meta,
                 lan_gpu_reachable,
                 active_backend_label,
+                active_live_canvas: None,
                 history,
             }),
             laptop_provider,
@@ -719,6 +734,14 @@ impl DaemonEngine {
             }
             IpcRequest::RequestScreenVision { prompt } => {
                 self.queue_desktop_action(DesktopAction::CaptureScreen, Some(prompt))
+                    .await;
+            }
+            IpcRequest::GenerateLiveCanvas {
+                prompt,
+                update_canvas_id,
+                use_byok,
+            } => {
+                self.generate_live_canvas(Uuid::new_v4(), prompt, update_canvas_id, use_byok)
                     .await;
             }
             IpcRequest::SaveByokConfig {
@@ -1207,11 +1230,14 @@ impl DaemonEngine {
         self.emit_audit("user", "submit_prompt", RiskClass::ReadOnly, &redacted_for_log);
 
         if let Some(rest) = trimmed.strip_prefix("/byok ") {
-            self.handle_byok_prompt(turn_id, rest.trim().to_owned()).await;
-            return;
-        }
-        if use_byok {
-            self.handle_byok_prompt(turn_id, trimmed.to_owned()).await;
+            let clean_rest = rest.trim();
+            let has_canvas = self.inner.lock().await.active_live_canvas.is_some();
+            if let Some(intent) = detect_live_canvas_intent(clean_rest, has_canvas) {
+                self.dispatch_live_canvas_intent(turn_id, intent, true)
+                    .await;
+            } else {
+                self.handle_byok_prompt(turn_id, clean_rest.to_owned()).await;
+            }
             return;
         }
 
@@ -1261,9 +1287,22 @@ impl DaemonEngine {
             return;
         }
 
-        // 5. Natural-language Map & Holo-Window triggers
+        // 5. Natural-language Map & Holo-Window triggers (maps use interactive OSM Live-Canvas in ONLINE mode)
         if let Some(reply) = self.try_natural_language_action(trimmed).await {
             self.reply_instant_and_speak(turn_id, reply, true).await;
+            return;
+        }
+
+        // 6. Live-Coding Holo-Canvas: J.A.R.V.I.S. dynamically codes ANY animation / simulation / visual!
+        let has_canvas = self.inner.lock().await.active_live_canvas.is_some();
+        if let Some(intent) = detect_live_canvas_intent(trimmed, has_canvas) {
+            self.dispatch_live_canvas_intent(turn_id, intent, use_byok)
+                .await;
+            return;
+        }
+
+        if use_byok {
+            self.handle_byok_prompt(turn_id, trimmed.to_owned()).await;
             return;
         }
 
@@ -1499,6 +1538,11 @@ impl DaemonEngine {
                                     subtitle: sub,
                                 });
                             }
+                            LlmDirective::LiveCanvas(spec) => {
+                                engine
+                                    .generate_live_canvas(Uuid::new_v4(), spec, None, false)
+                                    .await;
+                            }
                             LlmDirective::DesktopAction(act) => {
                                 engine.queue_desktop_action(act, None).await;
                             }
@@ -1520,6 +1564,324 @@ impl DaemonEngine {
                     return;
                 }
                 Err(join_err) => info!("inference stream aborted/ended: {join_err}"),
+            }
+
+            let rest = engine.resting_state().await;
+            engine.transition_state(rest).await;
+        });
+
+        let mut guard = self.inner.lock().await;
+        if let Some(prev) = guard.active_stream_abort.replace(task.abort_handle()) {
+            prev.abort();
+        }
+    }
+
+    async fn dispatch_live_canvas_intent(
+        self: &Arc<Self>,
+        turn_id: Uuid,
+        intent: LiveCanvasIntent,
+        use_byok: bool,
+    ) {
+        match intent {
+            LiveCanvasIntent::CreateNew { topic } => {
+                self.generate_live_canvas(turn_id, topic, None, use_byok)
+                    .await;
+            }
+            LiveCanvasIntent::ModifyActive { instruction } => {
+                let active_id = self
+                    .inner
+                    .lock()
+                    .await
+                    .active_live_canvas
+                    .as_ref()
+                    .map(|c| c.canvas_id.clone());
+                self.generate_live_canvas(turn_id, instruction, active_id, use_byok)
+                    .await;
+            }
+        }
+    }
+
+    /// Dynamically live-codes an interactive, 60 FPS OLED HTML5 Canvas/SVG/JS visualization
+    /// using either the active local/LAN-GPU Ollama model OR Cloud BYOK, sanitizes it,
+    /// writes it to `data/live_canvases/`, and instructs the HUD to open (or live-reload)
+    /// an isolated `jarvis-holo-canvas.exe` sandbox window!
+    async fn generate_live_canvas(
+        self: &Arc<Self>,
+        turn_id: Uuid,
+        prompt: String,
+        update_canvas_id: Option<String>,
+        use_byok: bool,
+    ) {
+        let (existing_canvas, mode, lan_meta, byok_meta, spent, active_local_model, voice_profile) = {
+            let guard = self.inner.lock().await;
+            (
+                guard.active_live_canvas.clone(),
+                guard.network_mode,
+                guard.lan_gpu_meta.clone(),
+                guard.byok_meta.clone(),
+                guard.byok_spent_today_usd,
+                guard.active_model.clone(),
+                guard.voice_profile.clone(),
+            )
+        };
+
+        let is_update = update_canvas_id.is_some()
+            && existing_canvas
+                .as_ref()
+                .is_some_and(|c| Some(c.canvas_id.as_str()) == update_canvas_id.as_deref());
+
+        let (canvas_id, title, messages) = if is_update
+            && let Some(prev) = existing_canvas
+        {
+            let user_msg = format!(
+                "AKTUELLER HTML-CODE:\n{}\n\nGEWÜNSCHTE ÄNDERUNG:\n{}",
+                prev.html, prompt
+            );
+            (
+                prev.canvas_id,
+                prev.title,
+                vec![
+                    ChatMessage::text(
+                        "system",
+                        LIVE_CANVAS_UPDATE_SYSTEM_PROMPT.to_owned(),
+                        SensitivityLabel::CloudAllowed,
+                    ),
+                    ChatMessage::text("user", user_msg, SensitivityLabel::CloudAllowed),
+                ],
+            )
+        } else {
+            let id = Uuid::new_v4().simple().to_string();
+            let short_id = id.get(..10).unwrap_or(&id).to_owned();
+            let t = derive_canvas_title(&prompt);
+            (
+                short_id,
+                t,
+                vec![
+                    ChatMessage::text(
+                        "system",
+                        LIVE_CANVAS_SYSTEM_PROMPT.to_owned(),
+                        SensitivityLabel::CloudAllowed,
+                    ),
+                    ChatMessage::text("user", prompt.clone(), SensitivityLabel::CloudAllowed),
+                ],
+            )
+        };
+
+        let stage_msg = if is_update {
+            format!("Live-Coding Update für '{title}' läuft — aktualisiere offenes Holo-Fenster...")
+        } else {
+            format!("Live-Coding gestartet für '{title}' — programmiere interaktive OLED-Animation...")
+        };
+        let _ = self.events.send(IpcEvent::LiveCanvasStatus {
+            title: title.clone(),
+            stage: stage_msg.clone(),
+        });
+        let _ = self.events.send(IpcEvent::AssistantDelta {
+            turn_id,
+            chunk: format!("{stage_msg}\n"),
+            done: false,
+            latency_ms: None,
+        });
+
+        self.transition_state(AssistantState::Thinking).await;
+        let engine = Arc::clone(self);
+
+        let task = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let raw_html_res: Result<String, String> =
+                if use_byok && mode == NetworkMode::OnlineExplicit {
+                    if spent >= byok_meta.daily_cost_cap_usd {
+                        Err(format!(
+                            "BYOK daily hardcap (${:.2}) reached",
+                            byok_meta.daily_cost_cap_usd
+                        ))
+                    } else if let Ok(Some(api_key)) =
+                        engine.secret_store.get_secret(byok_meta.preset.secret_slot_name())
+                    {
+                        match ByokCloudProvider::new(
+                            byok_meta.preset,
+                            &byok_meta.base_url,
+                            byok_meta.azure_api_version.clone(),
+                            api_key,
+                            byok_meta.max_tokens_cap.clamp(3500, 8192),
+                            Duration::from_secs(90),
+                        ) {
+                            Ok(cloud) => {
+                                let req = InferenceRequest {
+                                    model: byok_meta.model.clone(),
+                                    messages,
+                                    max_tokens: byok_meta.max_tokens_cap.clamp(3500, 8192),
+                                    temperature: 0.35,
+                                    network_mode: mode,
+                                    fast_mode_no_think: false,
+                                    num_ctx: 16_384,
+                                };
+                                match cloud.complete(req).await {
+                                    Ok(resp) => {
+                                        let tokens = f64::from(
+                                            resp.prompt_tokens + resp.completion_tokens,
+                                        );
+                                        let est_cost = (tokens / 1_000_000.0_f64) * 2.0_f64;
+                                        {
+                                            let mut guard = engine.inner.lock().await;
+                                            guard.byok_spent_today_usd += est_cost;
+                                            guard.last_latency_ms = Some(resp.latency_ms);
+                                        }
+                                        engine.broadcast_byok_config().await;
+                                        Ok(resp.content)
+                                    }
+                                    Err(err) => Err(format!("BYOK live-coding failed: {err}")),
+                                }
+                            }
+                            Err(err) => Err(format!("BYOK config error: {err}")),
+                        }
+                    } else {
+                        Err("No BYOK API key stored in Windows Credential Manager.".to_owned())
+                    }
+                } else {
+                    let (provider, lan_reachable) =
+                        probe_active_local_provider(&engine.laptop_provider, &lan_meta).await;
+                    let model = if lan_reachable && !lan_meta.preferred_model.is_empty() {
+                        lan_meta.preferred_model.clone()
+                    } else {
+                        active_local_model
+                    };
+
+                    if model.starts_with("none") {
+                        Err(
+                            "Kein lokales Ollama-Modell verfügbar. Installiere z. B. 'ollama pull qwen3:4b' oder aktiviere BYOK / Gaming-PC GPU."
+                                .to_owned(),
+                        )
+                    } else {
+                        let req = InferenceRequest {
+                            model: model.clone(),
+                            messages,
+                            max_tokens: 4096,
+                            temperature: 0.35,
+                            network_mode: mode,
+                            fast_mode_no_think: lan_meta.fast_mode_no_think,
+                            num_ctx: 16_384,
+                        };
+                        let (tx, mut rx) = mpsc::channel(64);
+                        let stream_task =
+                            tokio::spawn(async move { provider.complete_stream(req, tx).await });
+
+                        let mut collected = String::with_capacity(8192);
+                        let mut last_tick = std::time::Instant::now();
+                        while let Some(delta) = rx.recv().await {
+                            collected.push_str(&delta.chunk);
+                            if last_tick.elapsed() >= Duration::from_millis(650) {
+                                last_tick = std::time::Instant::now();
+                                let kb = collected.len() as f32 / 1024.0_f32;
+                                let _ = engine.events.send(IpcEvent::LiveCanvasStatus {
+                                    title: title.clone(),
+                                    stage: format!("LIVE-CODING... ({kb:.1} KB generiert)"),
+                                });
+                            }
+                        }
+
+                        match stream_task.await {
+                            Ok(Ok(_)) => Ok(collected),
+                            Ok(Err(err)) => Err(format!("Lokales Live-Coding Fehler ({model}): {err}")),
+                            Err(join_err) => Err(format!("Live-Coding abgebrochen: {join_err}")),
+                        }
+                    }
+                };
+
+            let latency_ms = started.elapsed().as_millis() as u64;
+            match raw_html_res {
+                Ok(raw_reply) => {
+                    let html = extract_and_sanitize_canvas_html(&raw_reply, &title);
+                    let canvases_dir = engine.data_dir.join("live_canvases");
+                    let _ = std::fs::create_dir_all(&canvases_dir);
+                    let html_path = canvases_dir.join(format!("canvas_{canvas_id}.html"));
+
+                    if let Err(err) = std::fs::write(&html_path, &html) {
+                        let _ = engine.events.send(IpcEvent::Error {
+                            message: format!("Failed to write Live-Canvas file: {err}"),
+                        });
+                    } else {
+                        let kb = html.len() as f32 / 1024.0_f32;
+                        {
+                            let mut guard = engine.inner.lock().await;
+                            guard.last_latency_ms = Some(latency_ms);
+                            guard.active_stream_abort = None;
+                            guard.active_live_canvas = Some(ActiveLiveCanvas {
+                                canvas_id: canvas_id.clone(),
+                                title: title.clone(),
+                                html: html.clone(),
+                            });
+                            guard.history.push(ChatMessage::text(
+                                "user",
+                                prompt.clone(),
+                                SensitivityLabel::LocalOnly,
+                            ));
+                            guard.history.push(ChatMessage::text(
+                                "assistant",
+                                format!(
+                                    "Live-codierte interaktive OLED-Visualisierung '{title}' erstellt ({kb:.1} KB)."
+                                ),
+                                SensitivityLabel::LocalOnly,
+                            ));
+                        }
+                        engine.persist_session_history().await;
+
+                        let _ = engine.events.send(IpcEvent::LiveCanvasReady(LiveCanvasPayload {
+                            canvas_id: canvas_id.clone(),
+                            title: title.clone(),
+                            subtitle: format!("LIVE-CODED OLED SANDBOX ({kb:.1} KB)"),
+                            html_path: html_path.display().to_string(),
+                            allow_osm_tiles: false,
+                            width: 1080,
+                            height: 740,
+                            is_update,
+                        }));
+
+                        engine.emit_audit(
+                            "holo-canvas",
+                            if is_update {
+                                "live_canvas_updated"
+                            } else {
+                                "live_canvas_projected"
+                            },
+                            RiskClass::ReadOnly,
+                            &format!("id={canvas_id} bytes={} latency={latency_ms}ms", html.len()),
+                        );
+
+                        let summary = if is_update {
+                            format!(
+                                "Live-Update abgeschlossen ({kb:.1} KB in {latency_ms} ms) — das offene Holo-Fenster wurde direkt aktualisiert, Sir."
+                            )
+                        } else {
+                            format!(
+                                "Interaktive Animation live gecoded ({kb:.1} KB in {latency_ms} ms) und im isolierten OLED-Fenster geöffnet, Sir. Sage '/update ...' oder 'Ändere die Animation: ...' für Live-Anpassungen."
+                            )
+                        };
+                        if voice_profile.tts_enabled {
+                            engine.transition_state(AssistantState::Speaking).await;
+                            engine.tts.speak_sentence(
+                                if is_update {
+                                    "Holo-Fenster wurde live aktualisiert, Sir.".to_owned()
+                                } else {
+                                    "Interaktive Animation wurde live gecoded und geöffnet, Sir."
+                                        .to_owned()
+                                },
+                                voice_profile,
+                            );
+                        }
+                        let _ = engine.events.send(IpcEvent::AssistantDelta {
+                            turn_id,
+                            chunk: summary,
+                            done: true,
+                            latency_ms: Some(latency_ms),
+                        });
+                    }
+                }
+                Err(err) => {
+                    let _ = engine.events.send(IpcEvent::Error { message: err });
+                    engine.transition_state(AssistantState::Error).await;
+                    return;
+                }
             }
 
             let rest = engine.resting_state().await;
@@ -1722,23 +2084,66 @@ impl DaemonEngine {
                     "{:.4}°N, {:.4}°E // {}",
                     payload.lat, payload.lon, payload.source
                 );
-                let summary = if has_real_tiles {
+                let summary = if mode == NetworkMode::OnlineExplicit {
+                    // Launch ultra-smooth interactive pan & mouse-wheel-zoom OpenStreetMap Live-Canvas!
+                    let canvases_dir = self.data_dir.join("live_canvases");
+                    let _ = std::fs::create_dir_all(&canvases_dir);
+                    let safe_id: String = payload
+                        .city
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect::<String>()
+                        .to_lowercase();
+                    let canvas_id = format!("map_{}", if safe_id.is_empty() { "world" } else { &safe_id });
+                    let landmarks: Vec<(String, f32, f32)> = payload
+                        .landmarks
+                        .iter()
+                        .map(|l| (l.label.clone(), l.dx, l.dy))
+                        .collect();
+                    let map_html = build_interactive_osm_map_html(
+                        &payload.city,
+                        &payload.country,
+                        payload.lat,
+                        payload.lon,
+                        payload.zoom,
+                        &landmarks,
+                    );
+                    let html_path = canvases_dir.join(format!("{canvas_id}.html"));
+                    if std::fs::write(&html_path, &map_html).is_ok() {
+                        let _ = self.events.send(IpcEvent::LiveCanvasReady(LiveCanvasPayload {
+                            canvas_id,
+                            title: title.clone(),
+                            subtitle: subtitle.clone(),
+                            html_path: html_path.display().to_string(),
+                            allow_osm_tiles: true,
+                            width: 1080,
+                            height: 740,
+                            is_update: false,
+                        }));
+                    }
                     format!(
-                        "Echte OpenStreetMap-Kartenprojektion für {} ({}) geöffnet, Sir.",
+                        "Interaktive OpenStreetMap-Karte (Drag-Pan & Zoom) für {} ({}) im OLED-Fenster geöffnet, Sir.",
+                        payload.city, payload.country
+                    )
+                } else if has_real_tiles {
+                    format!(
+                        "Gecachte OpenStreetMap-Kartenprojektion für {} ({}) geöffnet, Sir.",
                         payload.city, payload.country
                     )
                 } else {
                     format!(
-                        "Karte für {} geöffnet (Air-Gap aktiv — schalte auf ONLINE für echte OpenStreetMap-Straßenkarten, Sir).",
+                        "Karte für {} geöffnet (Air-Gap aktiv — schalte auf ONLINE für interaktive OpenStreetMap-Strassenkarten, Sir).",
                         payload.city
                     )
                 };
                 let _ = self.events.send(IpcEvent::MapProjected(payload));
-                let _ = self.events.send(IpcEvent::OpenHoloWindow {
-                    kind: HoloWindowKind::MapView,
-                    title,
-                    subtitle,
-                });
+                if mode != NetworkMode::OnlineExplicit {
+                    let _ = self.events.send(IpcEvent::OpenHoloWindow {
+                        kind: HoloWindowKind::MapView,
+                        title,
+                        subtitle,
+                    });
+                }
                 self.emit_audit("holo", "open_map", RiskClass::ReadOnly, query);
                 summary
             }
@@ -2121,6 +2526,11 @@ impl DaemonEngine {
                                     title,
                                     subtitle: sub,
                                 });
+                            }
+                            LlmDirective::LiveCanvas(spec) => {
+                                engine
+                                    .generate_live_canvas(Uuid::new_v4(), spec, None, true)
+                                    .await;
                             }
                             LlmDirective::DesktopAction(act) => {
                                 engine.queue_desktop_action(act, None).await;

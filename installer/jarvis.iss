@@ -13,7 +13,7 @@
 #endif
 
 #define MyAppName "J.A.R.V.I.S."
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "SwissDev"
 #define MyAppURL "https://github.com/swissdev-ch/jarvis"
 #define MyAppExeName "jarvis-hud-ui.exe"
@@ -71,6 +71,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "..\dist\stage-{#Arch}\jarvis-hud-ui.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\dist\stage-{#Arch}\jarvis-daemon.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "..\dist\stage-{#Arch}\jarvis-holo-canvas.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\assets\jarvis.ico"; DestDir: "{app}\assets"; Components: core; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Components: core; Flags: ignoreversion
@@ -98,5 +99,6 @@ begin
   // Gracefully stop running J.A.R.V.I.S. binaries before upgrading in-place so no locked-file errors occur.
   Exec('taskkill.exe', '/F /IM jarvis-hud-ui.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM jarvis-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM jarvis-holo-canvas.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := '';
 end;

@@ -222,6 +222,19 @@ pub struct VisualOrbitNode {
     pub amber: bool,
 }
 
+/// Sandboxed live-coded interactive HTML5/Canvas/SVG/WebGL Holo-Window payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveCanvasPayload {
+    pub canvas_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub html_path: String,
+    pub allow_osm_tiles: bool,
+    pub width: u32,
+    pub height: u32,
+    pub is_update: bool,
+}
+
 /// Declarative animated visual scene generated dynamically by J.A.R.V.I.S.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicVisualScene {
@@ -489,6 +502,11 @@ pub enum IpcRequest {
     RequestScreenVision {
         prompt: String,
     },
+    GenerateLiveCanvas {
+        prompt: String,
+        update_canvas_id: Option<String>,
+        use_byok: bool,
+    },
     SaveByokConfig {
         preset: ByokProviderPreset,
         base_url: String,
@@ -541,6 +559,11 @@ pub enum IpcEvent {
     },
     MapProjected(MapLocationPayload),
     DynamicVisualProjected(DynamicVisualScene),
+    LiveCanvasReady(LiveCanvasPayload),
+    LiveCanvasStatus {
+        title: String,
+        stage: String,
+    },
     LanGpuUpdated(LanGpuConfigView),
     SessionCleared,
     TranscriptSubmitted {

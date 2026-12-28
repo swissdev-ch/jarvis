@@ -3,6 +3,7 @@
 mod actions;
 mod engine;
 mod ipc;
+mod live_canvas;
 mod map_atlas;
 
 use std::path::PathBuf;

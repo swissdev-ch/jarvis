@@ -14,7 +14,9 @@ mod holo_windows;
 mod ipc_client;
 mod reticle;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,8 +24,8 @@ use eframe::egui;
 use egui::{Color32, CornerRadius, FontId, Key, Stroke, Vec2};
 use jarvis_core::{
     ApprovalDecision, ApprovalRequest, AssistantState, ByokConfigView, DynamicVisualScene,
-    HoloWindowKind, IpcEvent, IpcRequest, LanGpuConfigView, MapLocationPayload, MemoryItemView,
-    NetworkMode, ResearchResultView, TelemetrySnapshot,
+    HoloWindowKind, IpcEvent, IpcRequest, LanGpuConfigView, LiveCanvasPayload, MapLocationPayload,
+    MemoryItemView, NetworkMode, ResearchResultView, TelemetrySnapshot,
 };
 use jarvis_tools_pc::TelemetryCollector;
 use uuid::Uuid;
@@ -161,6 +163,8 @@ struct JarvisHudApp {
     pending_approvals: Vec<ApprovalRequest>,
     double_confirm_checked: bool,
     holo_windows: HoloWindowManager,
+    live_canvas_procs: HashMap<String, Child>,
+    live_canvas_status: Option<String>,
 }
 
 impl JarvisHudApp {
@@ -224,12 +228,109 @@ impl JarvisHudApp {
                 turn_id: None,
                 speaker: "SYS".to_owned(),
                 color: CYAN_CORE,
-                text: "Ready. [F1] Pure Voice Core (hold SPACE or F4 for Push-to-Talk) · /speak Hello sir · /voice · /open schematic · /open memory · /demo-diff".to_owned(),
+                text: "Ready. [F1] Pure Voice Core · /canvas <Animation/Simulation/Diagramm> · /update <Änderung> · /news · /screen · [F4] Push-to-Talk".to_owned(),
                 meta: None,
             }],
             pending_approvals: Vec::new(),
             double_confirm_checked: false,
             holo_windows: HoloWindowManager::new(),
+            live_canvas_procs: HashMap::new(),
+            live_canvas_status: None,
+        }
+    }
+
+    fn resolve_holo_canvas_binary() -> Option<PathBuf> {
+        let exe_name = if cfg!(windows) {
+            "jarvis-holo-canvas.exe"
+        } else {
+            "jarvis-holo-canvas"
+        };
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join(exe_name);
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            for rel in ["target/release", "target/debug"] {
+                let cand = cwd.join(rel).join(exe_name);
+                if cand.exists() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
+    fn prune_exited_live_canvases(&mut self) {
+        self.live_canvas_procs
+            .retain(|_, child| matches!(child.try_wait(), Ok(None)));
+    }
+
+    fn close_all_live_canvases(&mut self) {
+        for (_, mut child) in self.live_canvas_procs.drain() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn spawn_or_reload_live_canvas(&mut self, payload: &LiveCanvasPayload) {
+        self.prune_exited_live_canvases();
+        self.live_canvas_status = None;
+
+        // If updating an already-open Holo-Canvas window, jarvis-holo-canvas auto-reloads on disk change!
+        if payload.is_update && self.live_canvas_procs.contains_key(&payload.canvas_id) {
+            self.push_audit(format!("[HOLO] HOT-RELOADED LIVE-CANVAS: {}", payload.title));
+            return;
+        }
+
+        // Replace stale window with same ID (e.g., same city map) if already open
+        if let Some(mut existing) = self.live_canvas_procs.remove(&payload.canvas_id) {
+            let _ = existing.kill();
+            let _ = existing.wait();
+        }
+
+        let Some(bin) = Self::resolve_holo_canvas_binary() else {
+            self.transcript.push(TranscriptEntry {
+                turn_id: None,
+                speaker: "ERR".to_owned(),
+                color: RED_ALERT,
+                text: "jarvis-holo-canvas.exe nicht gefunden. Baue das Workspace-Binary via 'cargo build -p jarvis-holo-canvas' oder installiere den v0.3.0-Installer.".to_owned(),
+                meta: None,
+            });
+            return;
+        };
+
+        let mut cmd = Command::new(bin);
+        cmd.arg("--file")
+            .arg(&payload.html_path)
+            .arg("--title")
+            .arg(&payload.title)
+            .arg("--width")
+            .arg(payload.width.to_string())
+            .arg("--height")
+            .arg(payload.height.to_string());
+        if payload.allow_osm_tiles {
+            cmd.arg("--allow-osm-tiles");
+        }
+
+        match cmd.spawn() {
+            Ok(child) => {
+                self.live_canvas_procs
+                    .insert(payload.canvas_id.clone(), child);
+                self.push_audit(format!("[HOLO] LAUNCHED LIVE-CANVAS: {}", payload.title));
+            }
+            Err(err) => {
+                self.transcript.push(TranscriptEntry {
+                    turn_id: None,
+                    speaker: "ERR".to_owned(),
+                    color: RED_ALERT,
+                    text: format!("Konnte jarvis-holo-canvas.exe nicht starten: {err}"),
+                    meta: None,
+                });
+            }
         }
     }
 
@@ -343,6 +444,12 @@ impl JarvisHudApp {
             }
             IpcEvent::DynamicVisualProjected(scene) => {
                 self.dynamic_visual = scene;
+            }
+            IpcEvent::LiveCanvasReady(payload) => {
+                self.spawn_or_reload_live_canvas(&payload);
+            }
+            IpcEvent::LiveCanvasStatus { title, stage } => {
+                self.live_canvas_status = Some(format!("{title} · {stage}"));
             }
             IpcEvent::LanGpuUpdated(cfg) => {
                 self.holo_windows.sync_lan_gpu_form(&cfg);
@@ -493,6 +600,7 @@ impl JarvisHudApp {
                 });
             }
             IpcEvent::Error { message } => {
+                self.live_canvas_status = None;
                 self.push_audit(format!("[ERR ] {message}"));
                 self.transcript.push(TranscriptEntry {
                     turn_id: None,
@@ -776,6 +884,16 @@ impl eframe::App for JarvisHudApp {
                             self.is_animating(),
                         );
 
+                        if let Some(status) = &self.live_canvas_status {
+                            ui.add_space(6.0_f32);
+                            ui.label(
+                                egui::RichText::new(format!("◈ {status}"))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(AMBER_STARK),
+                            );
+                        }
+
                         // Full, cleanly wrapped & scrollable subtitle below the core (zero truncation!)
                         if let Some(last) = self
                             .transcript
@@ -854,6 +972,16 @@ impl eframe::App for JarvisHudApp {
                             self.started_at.elapsed().as_secs_f32(),
                             self.is_animating(),
                         );
+
+                        if let Some(status) = &self.live_canvas_status {
+                            ui.add_space(6.0_f32);
+                            ui.label(
+                                egui::RichText::new(format!("◈ {status}"))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(AMBER_STARK),
+                            );
+                        }
                         ui.horizontal(|ui| {
                             if ui
                                 .small_button(
@@ -939,6 +1067,22 @@ impl eframe::App for JarvisHudApp {
                                     });
                                 }
                             }
+                        }
+
+                        if !self.live_canvas_procs.is_empty()
+                            && ui
+                                .small_button(
+                                    egui::RichText::new(format!(
+                                        "CLOSE HOLO ({})",
+                                        self.live_canvas_procs.len()
+                                    ))
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(AMBER_STARK),
+                                )
+                                .clicked()
+                        {
+                            self.close_all_live_canvases();
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1078,7 +1222,7 @@ impl eframe::App for JarvisHudApp {
                             egui::TextEdit::singleline(&mut self.command_input)
                                 .font(FontId::monospace(12.0_f32))
                                 .hint_text(
-                                    "Ask J.A.R.V.I.S. or /open research · /research https://... · /speak ...",
+                                    "Ask J.A.R.V.I.S. · /canvas <animation> · /update <change> · /news · /screen",
                                 ),
                         );
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -1161,6 +1305,16 @@ impl eframe::App for JarvisHudApp {
                             self.started_at.elapsed().as_secs_f32(),
                             self.is_animating(),
                         );
+
+                        if let Some(status) = &self.live_canvas_status {
+                            ui.add_space(6.0_f32);
+                            ui.label(
+                                egui::RichText::new(format!("◈ {status}"))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(AMBER_STARK),
+                            );
+                        }
 
                         // Minimal single-line hardware & backend whisper
                         ui.label(
@@ -1255,10 +1409,15 @@ impl eframe::App for JarvisHudApp {
         }
 
         // Adaptive FPS policy: high frame rate ONLY when animating; 1 Hz OLED idle otherwise
-        if self.is_animating() {
+        self.prune_exited_live_canvases();
+        if self.is_animating() || self.live_canvas_status.is_some() {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+    }
+
+    fn on_exit(&mut self) {
+        self.close_all_live_canvases();
     }
 }

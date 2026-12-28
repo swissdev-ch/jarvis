@@ -10,12 +10,13 @@ members = [
     "crates/audio-io",
     "crates/daemon",
     "crates/hud-ui",
+    "crates/holo-canvas",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.92"
 license-file = "LICENSE"
 publish = false
 
@@ -52,6 +53,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 sysinfo = "0.33"
+tao = "0.38"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "signal", "io-util"] }
 tracing = "0.1"
@@ -60,6 +62,7 @@ tts = { version = "0.26", default-features = false }
 url = "2.5"
 uuid = { version = "1.12", features = ["v4", "serde"] }
 webbrowser = "1.2"
+wry = "0.58"
 xcap = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 

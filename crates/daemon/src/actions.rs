@@ -25,6 +25,7 @@ pub enum LlmDirective {
     OpenMap(String),
     OpenBrowser(String),
     ShowVisual(DynamicVisualScene),
+    LiveCanvas(String),
     DesktopAction(DesktopAction),
 }
 
@@ -54,6 +55,11 @@ pub fn extract_llm_directives(reply: &str) -> (String, Vec<LlmDirective>) {
             let u = url.trim();
             if !u.is_empty() {
                 directives.push(LlmDirective::OpenBrowser(u.to_owned()));
+            }
+        } else if let Some(spec) = inner.strip_prefix("LIVE_CANVAS:") {
+            let s = spec.trim();
+            if !s.is_empty() {
+                directives.push(LlmDirective::LiveCanvas(s.to_owned()));
             }
         } else if let Some(json) = inner.strip_prefix("VISUAL:") {
             if let Ok(scene) = serde_json::from_str::<DynamicVisualScene>(json.trim()) {
