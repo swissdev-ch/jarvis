@@ -1,8 +1,14 @@
-# J.A.R.V.I.S.
+<p align="center">
+  <img src="assets/jarvis.png" alt="J.A.R.V.I.S. Logo" width="140" />
+</p>
+
+<h1 align="center">J.A.R.V.I.S.</h1>
 
 Modular, **offline-first**, Zero-Trust personal AI assistant built in 100 % Rust (`Cargo` workspace) with optional BYOK cloud providers (**OpenAI**, **Google Gemini**, **Microsoft Azure OpenAI**), local `XChaCha20-Poly1305` encrypted memory, sandboxed PC access, offline German/English voice control (**Whisper Large-v3-Turbo** + **Neural Piper TTS**), and an *Iron Man*-inspired pure OLED (`#000000`) multi-window HUD.
 
-> **Disclaimer:** Fan-inspired technical interface concept by **SwissDev** (`swissdev.ch@gmail.com`); unaffiliated with, endorsed by, or associated with Marvel Entertainment or Disney.
+> **Disclaimer:** Fan-inspired technical interface concept by **SwissDev**; unaffiliated with, endorsed by, or associated with Marvel Entertainment or Disney.
+>
+> **Built with [Google Antigravity](https://antigravity.google).**
 
 ## What J.A.R.V.I.S. Can Do Today
 - **Offline-First Local AI (`Ollama` / `llama-server`):** Hard Air-Gap default (`OfflineLocked`) enforced at HTTP-client level; automatic local chat model selection (`qwen3:8b`, `qwen3:4b`, `qwen3:14b`, skipping embedding models) with live SSE streaming.
@@ -33,7 +39,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Arch x64 -In
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for full architecture, threat model, and crate dependency graph.
 
-## License & Contact
+## License
 **Source-Available Personal Use & No-Redistribution License** — you may inspect, compile, use, and privately modify the code for personal non-commercial use, but **republishing modified/unmodified copies or commercial use is strictly prohibited**. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Contact: **SwissDev** — `swissdev.ch@gmail.com`
+Maintained by **SwissDev**. Built with **Google Antigravity**.
