@@ -162,23 +162,102 @@ pub enum HoloWindowKind {
     Schematic,
     ResearchByok,
     MapView,
+    DynamicVisual,
 }
 
 impl HoloWindowKind {
     #[must_use]
     pub const fn default_title(self) -> &'static str {
         match self {
-            Self::Telemetry => "J.A.R.V.I.S. // HARDWARE TELEMETRY",
+            Self::Telemetry => "J.A.R.V.I.S. // HARDWARE & LAN GPU",
             Self::MemoryVault => "J.A.R.V.I.S. // ENCRYPTED MEMORY VAULT",
             Self::SecurityAudit => "J.A.R.V.I.S. // ZERO-TRUST SECURITY & AUDIT",
             Self::Schematic => "J.A.R.V.I.S. // HOLOGRAPHIC SCHEMATIC",
             Self::ResearchByok => "J.A.R.V.I.S. // ONLINE RESEARCH & BYOK",
-            Self::MapView => "J.A.R.V.I.S. // TACTICAL MAP PROJECTION",
+            Self::MapView => "J.A.R.V.I.S. // REAL MAP PROJECTION",
+            Self::DynamicVisual => "J.A.R.V.I.S. // DYNAMIC VISUAL CANVAS",
         }
     }
 }
 
-/// Landmark marker placed on the OLED Tactical Map Holo-Window (normalized offset from city center).
+/// Home-LAN Gaming-PC GPU Offload status & settings (strictly private RFC1918 LAN only!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanGpuConfigView {
+    pub enabled: bool,
+    pub endpoint_url: String,
+    pub preferred_model: String,
+    pub fast_mode_no_think: bool,
+    pub active_backend: String,
+    pub lan_reachable: bool,
+}
+
+impl Default for LanGpuConfigView {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint_url: "http://192.168.1.100:11434".to_owned(),
+            preferred_model: "qwen3:8b".to_owned(),
+            fast_mode_no_think: true,
+            active_backend: "LAPTOP LOCAL (127.0.0.1)".to_owned(),
+            lan_reachable: false,
+        }
+    }
+}
+
+/// Single bar item in a dynamically generated J.A.R.V.I.S. animated visual.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualBarItem {
+    pub label: String,
+    pub value: f32,
+    pub max_value: f32,
+    pub unit: String,
+}
+
+/// Single animated geometric primitive in a dynamic visual projection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualOrbitNode {
+    pub label: String,
+    pub radius_norm: f32,
+    pub speed: f32,
+    pub amber: bool,
+}
+
+/// Declarative animated visual scene generated dynamically by J.A.R.V.I.S.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicVisualScene {
+    pub title: String,
+    pub subtitle: String,
+    pub summary: String,
+    pub bars: Vec<VisualBarItem>,
+    pub orbits: Vec<VisualOrbitNode>,
+    pub bullets: Vec<String>,
+    pub browser_url: Option<String>,
+}
+
+impl Default for DynamicVisualScene {
+    fn default() -> Self {
+        Self {
+            title: "SYSTEM OVERVIEW".to_owned(),
+            subtitle: "DYNAMIC VISUAL ENGINE READY".to_owned(),
+            summary: "J.A.R.V.I.S. can project animated charts, orbital diagrams, live briefings, and interactive HTML visuals on demand.".to_owned(),
+            bars: vec![
+                VisualBarItem { label: "LOCAL CORE".to_owned(), value: 94.0, max_value: 100.0, unit: "%".to_owned() },
+                VisualBarItem { label: "ZERO-TRUST".to_owned(), value: 100.0, max_value: 100.0, unit: "%".to_owned() },
+            ],
+            orbits: vec![
+                VisualOrbitNode { label: "CORE".to_owned(), radius_norm: 0.42, speed: 0.8, amber: false },
+                VisualOrbitNode { label: "VAULT".to_owned(), radius_norm: 0.72, speed: -0.5, amber: true },
+            ],
+            bullets: vec![
+                "Ask: 'Visualisiere einen Vergleich von Rust, Python und C++'".to_owned(),
+                "Ask: 'Zeig mir eine Karte von London' (real OpenStreetMap tiles in ONLINE mode)".to_owned(),
+            ],
+            browser_url: None,
+        }
+    }
+}
+
+/// Landmark marker placed on the OLED Map Holo-Window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapLandmark {
     pub label: String,
@@ -187,15 +266,18 @@ pub struct MapLandmark {
 }
 
 /// Geographic projection payload rendered inside `HoloWindowKind::MapView`.
+/// When `tile_png_path` is present, renders REAL Stark-styled OpenStreetMap street tiles!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapLocationPayload {
     pub city: String,
     pub country: String,
     pub lat: f64,
     pub lon: f64,
+    pub zoom: u8,
     pub source: String,
+    pub tile_png_path: Option<String>,
+    pub openstreetmap_url: String,
     pub landmarks: Vec<MapLandmark>,
-    /// Stylized waterway / coastline vector path in normalized `-1.0..=1.0` coordinates.
     pub waterway_path: Vec<[f32; 2]>,
 }
 
@@ -206,13 +288,15 @@ impl Default for MapLocationPayload {
             country: "United Kingdom".to_owned(),
             lat: 51.5074_f64,
             lon: -0.1278_f64,
-            source: "OFFLINE VECTOR ATLAS".to_owned(),
+            zoom: 12,
+            source: "OFFLINE — UNLOCK ONLINE FOR LIVE OSM STREET TILES".to_owned(),
+            tile_png_path: None,
+            openstreetmap_url: "https://www.openstreetmap.org/#map=12/51.5074/-0.1278".to_owned(),
             landmarks: vec![
                 MapLandmark { label: "BIG BEN".to_owned(), dx: -0.08, dy: 0.05 },
                 MapLandmark { label: "TOWER BRIDGE".to_owned(), dx: 0.24, dy: 0.03 },
                 MapLandmark { label: "HYDE PARK".to_owned(), dx: -0.34, dy: -0.04 },
                 MapLandmark { label: "CANARY WHARF".to_owned(), dx: 0.52, dy: 0.08 },
-                MapLandmark { label: "BUCKINGHAM PALACE".to_owned(), dx: -0.19, dy: 0.09 },
             ],
             waterway_path: vec![
                 [-0.95, 0.32], [-0.62, 0.24], [-0.36, 0.28], [-0.14, 0.12],
@@ -390,6 +474,20 @@ pub enum IpcRequest {
     },
     OpenMapCity {
         query: String,
+        zoom: Option<u8>,
+    },
+    OpenUrlInBrowser {
+        url: String,
+    },
+    SaveLanGpuConfig {
+        enabled: bool,
+        endpoint_url: String,
+        preferred_model: String,
+        fast_mode_no_think: bool,
+    },
+    ClearSessionHistory,
+    RequestScreenVision {
+        prompt: String,
     },
     SaveByokConfig {
         preset: ByokProviderPreset,
@@ -442,6 +540,9 @@ pub enum IpcEvent {
         stt_status: String,
     },
     MapProjected(MapLocationPayload),
+    DynamicVisualProjected(DynamicVisualScene),
+    LanGpuUpdated(LanGpuConfigView),
+    SessionCleared,
     TranscriptSubmitted {
         text: String,
     },

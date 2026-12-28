@@ -13,6 +13,7 @@ workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 hex.workspace = true
+image.workspace = true
 jarvis-audio-io.workspace = true
 jarvis-core.workspace = true
 jarvis-inference.workspace = true

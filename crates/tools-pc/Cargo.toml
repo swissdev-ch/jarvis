@@ -10,10 +10,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
+enigo.workspace = true
+image.workspace = true
 jarvis-core.workspace = true
 jarvis-security.workspace = true
 serde.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+url.workspace = true
+webbrowser.workspace = true
+xcap.workspace = true

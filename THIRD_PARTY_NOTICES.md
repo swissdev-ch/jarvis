@@ -7,15 +7,15 @@ copyleft-free permissive licenses via `deny.toml` (`cargo-deny`).
 ## Core Rust Ecosystem Dependencies
 - `tokio`, `serde`, `serde_json`, `thiserror`, `anyhow`, `tracing`, `tracing-subscriber`,
   `reqwest`, `regex`, `url`, `uuid`, `chrono`, `sha2`, `hmac`, `hex`, `rand`,
-  `zeroize`, `async-trait`, `sysinfo` — Dual-licensed under MIT / Apache-2.0.
+  `zeroize`, `async-trait`, `sysinfo`, `base64`, `image`, `webbrowser` — Dual-licensed under MIT / Apache-2.0.
 - `egui` & `eframe` / `wgpu` — Dual-licensed under MIT / Apache-2.0.
+- `enigo` (MIT) & `xcap` (Apache-2.0) — Local desktop input automation and screen capture.
+- `chacha20poly1305` (MIT / Apache-2.0) & `rusqlite` bundled SQLite (MIT / Public Domain).
 
-## Planned Native / Bindings Components (Phases 2–3)
-- **SQLCipher Community Edition** (Phase 2): BSD-3-Clause (Copyright Zetetic LLC).
-  Attribution notices will be preserved in full when linked.
-- **whisper.cpp / whisper-rs** (Phase 3): MIT License.
-- **ONNX Runtime (`ort`) / Piper / Kokoro TTS models** (Phase 3): MIT / Apache-2.0
-  (model-specific non-copyleft licenses verified per artifact before bundling).
+## Local Voice & Inference Binaries (Downloaded Optionally by User)
+- **whisper.cpp** (`whisper-cli.exe` + GGML models): MIT License.
+- **Piper TTS** (`piper.exe` + ONNX voices): MIT License.
+- **Ollama** (optional external local LLM runtime): MIT License.
 
 Run `cargo deny check licenses` before every release to verify zero GPL/AGPL
 contamination across the full dependency graph.

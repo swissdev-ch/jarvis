@@ -1,12 +1,14 @@
-//! Authoritative Phase-2 daemon coordinator:
-//! - Windows Credential Manager (`WinCredSecretStore`) for Audit HMAC & Memory Vault Master Key
-//! - Encrypted local memory vault (`XChaCha20-Poly1305` + SQLite FTS5 + semantic search)
-//! - Real sandboxed `Exec` (`SafeProcessRunner`) & `Mutate` diff preview + atomic write
-//! - Live SSE streaming against local Ollama loopback + instant Barge-In abort
-//! - Dynamic `OpenHoloWindow` dispatch so J.A.R.V.I.S. spawns animated secondary HUD windows
+//! Authoritative v0.2.0 J.A.R.V.I.S. daemon coordinator:
+//! - Home-LAN Gaming-PC GPU Offload (strict RFC1918 private LAN + 450 ms auto-failover to laptop)
+//! - Fast interactive Ollama `/api/chat` (`think: false`, `num_ctx: 16384`, multimodal vision)
+//! - Persistent encrypted session history (48 turns in `EncryptedVaultStore`) + long-term FTS5 vault
+//! - Live News & Web Search grounding for local & cloud AI (strictly `OnlineExplicit`)
+//! - Real OpenStreetMap 3×3 Stark-styled street tiles + cached offline fallback
+//! - Zero-Trust Desktop Control (Browser, Allowlisted Apps, Mouse/Keyboard `enigo`, Screen Vision `xcap`)
+//! - Dynamic Generative Visual Canvas (`[[VISUAL:{...}]]` -> animated OLED secondary window)
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,12 +19,13 @@ use jarvis_audio_io::{
 };
 use jarvis_core::{
     ApprovalDecision, ApprovalRequest, AssistantState, ByokConfigView, ByokProviderPreset,
-    HoloWindowKind, IpcEvent, IpcRequest, MemoryItemView, NetworkMode, ResearchResultView,
-    RiskClass, SensitivityLabel, TaintSource, TaintState, TelemetrySnapshot,
+    DynamicVisualScene, HoloWindowKind, IpcEvent, IpcRequest, LanGpuConfigView, MemoryItemView,
+    NetworkMode, ResearchResultView, RiskClass, SensitivityLabel, TaintSource, TaintState,
+    TelemetrySnapshot,
 };
 use jarvis_inference::{
-    ByokCloudProvider, ChatMessage, InferenceProvider, InferenceRequest, LocalOpenAiProvider,
-    LoopbackEndpoint, pick_best_chat_model,
+    ByokCloudProvider, ChatMessage, InferenceProvider, InferenceRequest, LanEndpoint,
+    LocalOllamaProvider, LoopbackEndpoint, is_vision_model, pick_best_chat_model,
 };
 use jarvis_memory::{EncryptedVaultStore, MemoryRecord, MemoryStore, MemoryTier, Provenance};
 use jarvis_research::{DomainPolicy, OnlineResearchEngine};
@@ -31,7 +34,8 @@ use jarvis_security::{
     WinCredSecretStore,
 };
 use jarvis_tools_pc::{
-    CommandAllowlist, SafeFileTools, SafeProcessRunner, SafeProcessSpec, TelemetryCollector,
+    CommandAllowlist, DesktopAction, SafeFileTools, SafeProcessRunner, SafeProcessSpec,
+    TelemetryCollector, execute_approved_desktop_action, validate_browser_url,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -41,9 +45,27 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434/v1/";
+use crate::actions::{
+    LlmDirective, build_news_visual, detect_browser_intent, detect_desktop_control_intent,
+    detect_live_news_query, detect_screen_vision_intent, extract_llm_directives, strip_think_tags,
+};
+
+pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434";
 pub const VAULT_CIPHER_LABEL: &str = "XChaCha20-Poly1305 + SQLite FTS5 (WinCred)";
 const AUDIT_HMAC_SECRET_NAME: &str = "audit_log_hmac_key_v1";
+const SESSION_HISTORY_KEY: &str = "__jarvis_session_history_v1";
+const MAX_HISTORY_MESSAGES: usize = 48;
+
+const SYSTEM_PROMPT_JARVIS: &str = "\
+You are J.A.R.V.I.S., a calm, concise, local-first technical AI assistant (inspired by Iron Man) running on the user's workstation. \
+Respond directly in the user's language (German or English). Use no emojis and no filler. \
+Remember previous turns in this conversation carefully. \
+You can trigger real HUD actions by placing ONE directive tag on its own line at the very end of your reply when helpful:
+- Open a real map: [[OPEN_MAP:CityName]]
+- Open a website in the browser (operator approves): [[OPEN_BROWSER:https://example.com]]
+- Project a custom animated OLED visual window with charts/orbits/bullets: [[VISUAL:{\"title\":\"...\",\"subtitle\":\"...\",\"summary\":\"...\",\"bars\":[{\"label\":\"A\",\"value\":80,\"max_value\":100,\"unit\":\"%\"}],\"orbits\":[{\"label\":\"CORE\",\"radius_norm\":0.5,\"speed\":0.8,\"amber\":false}],\"bullets\":[\"point 1\"],\"browser_url\":null}]]
+- Control the laptop (always requires HUD approval): [[PC_ACTION:{\"LaunchApp\":{\"app_id\":\"calc\"}}]] or [[PC_ACTION:{\"KeyCombo\":{\"combo\":\"vol_up\"}}]]
+Never claim you executed an action unless it was actually approved.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedByokMeta {
@@ -74,10 +96,24 @@ impl Default for PersistedByokMeta {
     }
 }
 
-const SYSTEM_PROMPT_JARVIS: &str = "\
-You are J.A.R.V.I.S., a precise, calm, local-first technical AI assistant running offline on the user's workstation. \
-Respond concisely in the user's language (German or English). Use no emojis and no filler. \
-Never invent command execution results; privileged PC actions require explicit HUD approval.";
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedLanGpuMeta {
+    enabled: bool,
+    endpoint_url: String,
+    preferred_model: String,
+    fast_mode_no_think: bool,
+}
+
+impl Default for PersistedLanGpuMeta {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint_url: "http://192.168.1.100:11434".to_owned(),
+            preferred_model: "qwen3:8b".to_owned(),
+            fast_mode_no_think: true,
+        }
+    }
+}
 
 enum PendingActionKind {
     ExecCommand {
@@ -88,6 +124,10 @@ enum PendingActionKind {
     FileMutation {
         path: PathBuf,
         new_content: String,
+    },
+    DesktopControl {
+        action: DesktopAction,
+        vision_prompt: Option<String>,
     },
 }
 
@@ -112,16 +152,21 @@ struct DaemonInner {
     research_policy: DomainPolicy,
     byok_meta: PersistedByokMeta,
     byok_spent_today_usd: f64,
+    lan_gpu_meta: PersistedLanGpuMeta,
+    lan_gpu_reachable: bool,
+    active_backend_label: String,
     history: Vec<ChatMessage>,
 }
 
 /// Shared, thread-safe coordinator backing all IPC client connections.
 pub struct DaemonEngine {
     inner: Mutex<DaemonInner>,
-    provider: LocalOpenAiProvider,
+    laptop_provider: LocalOllamaProvider,
     memory: EncryptedVaultStore,
     secret_store: WinCredSecretStore,
+    data_dir: PathBuf,
     byok_meta_path: PathBuf,
+    lan_gpu_meta_path: PathBuf,
     research_engine: OnlineResearchEngine,
     policy: PolicyEngine,
     allowlist: CommandAllowlist,
@@ -133,7 +178,7 @@ pub struct DaemonEngine {
     events: broadcast::Sender<IpcEvent>,
 }
 
-fn resolve_models_dir(workspace_dir: &std::path::Path) -> PathBuf {
+fn resolve_models_dir(workspace_dir: &Path) -> PathBuf {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -179,7 +224,7 @@ impl DaemonEngine {
         let audit_hmac_key = load_or_create_audit_key(&secret_store)?;
 
         let loopback = LoopbackEndpoint::parse(DEFAULT_OLLAMA_ENDPOINT)?;
-        let provider = LocalOpenAiProvider::new(loopback, Duration::from_secs(90))?;
+        let laptop_provider = LocalOllamaProvider::from_loopback(loopback, Duration::from_secs(120))?;
 
         let audit_path = data_dir.join("audit.jsonl");
         let audit = AuditLog::open(audit_path, audit_hmac_key)?;
@@ -188,7 +233,6 @@ impl DaemonEngine {
         let vault_path = data_dir.join("memory.jarvis.enc");
         let (memory, bootstrap) = EncryptedVaultStore::open_or_init(vault_path, &secret_store)?;
         if let Some(recovery_key) = bootstrap.freshly_generated_recovery_key {
-            // Printed ONCE to local operator console, never written to audit logs.
             println!("========================================================================");
             println!(" J.A.R.V.I.S. ENCRYPTED MEMORY VAULT INITIALIZED (Windows Credential Mgr)");
             println!(" SAVE THIS ONE-TIME 256-BIT RECOVERY KEY OFFLINE (SHOWN ONCE):");
@@ -196,9 +240,43 @@ impl DaemonEngine {
             println!("========================================================================");
         }
 
-        let available_models = provider.list_chat_models().await.unwrap_or_default();
-        let active_model = pick_best_chat_model(&available_models)
-            .unwrap_or_else(|| "none (ollama pull qwen3:8b)".to_owned());
+        let byok_meta_path = data_dir.join("byok_config.json");
+        let byok_meta = std::fs::read_to_string(&byok_meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PersistedByokMeta>(&s).ok())
+            .unwrap_or_default();
+
+        let lan_gpu_meta_path = data_dir.join("lan_gpu_config.json");
+        let lan_gpu_meta = std::fs::read_to_string(&lan_gpu_meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PersistedLanGpuMeta>(&s).ok())
+            .unwrap_or_default();
+
+        // Check Home-LAN Gaming PC GPU first (450 ms fast probe) if enabled!
+        let (active_provider, lan_gpu_reachable) =
+            probe_active_local_provider(&laptop_provider, &lan_gpu_meta).await;
+        let available_models = active_provider.list_chat_models().await.unwrap_or_default();
+        let active_model = if lan_gpu_reachable && available_models.contains(&lan_gpu_meta.preferred_model)
+        {
+            lan_gpu_meta.preferred_model.clone()
+        } else {
+            pick_best_chat_model(&available_models, !lan_gpu_reachable)
+                .unwrap_or_else(|| "none (ollama pull qwen3:4b)".to_owned())
+        };
+        let active_backend_label = active_provider.backend_label().to_owned();
+
+        // Restore encrypted session conversation history from vault so context survives restarts!
+        let mut history = vec![ChatMessage::text(
+            "system",
+            SYSTEM_PROMPT_JARVIS.to_owned(),
+            SensitivityLabel::CloudAllowed,
+        )];
+        if let Ok(all) = memory.export_all().await
+            && let Some(session_rec) = all.into_iter().find(|r| r.key == SESSION_HISTORY_KEY)
+            && let Ok(restored) = serde_json::from_str::<Vec<ChatMessage>>(&session_rec.content)
+        {
+            history.extend(restored.into_iter().take(MAX_HISTORY_MESSAGES));
+        }
 
         let network_mode = NetworkMode::OfflineLocked;
         let state = AssistantState::OfflineLocked;
@@ -211,26 +289,18 @@ impl DaemonEngine {
             "daemon_startup",
             RiskClass::ReadOnly,
             &format!(
-                "mode={network_mode:?} state={} models={} vault_records={} verified_audit={verified} voice={} ram={}/{}",
-                state.as_label(),
-                available_models.len(),
-                bootstrap.record_count,
-                voice_profile.voice_id,
+                "v0.2.0 mode={network_mode:?} backend={active_backend_label} model={active_model} restored_turns={} verified_audit={verified} ram={}/{}",
+                history.len().saturating_sub(1),
                 snap.ram_used_mb,
                 snap.ram_total_mb
             ),
         )?;
 
-        let byok_meta_path = data_dir.join("byok_config.json");
-        let byok_meta = std::fs::read_to_string(&byok_meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<PersistedByokMeta>(&s).ok())
-            .unwrap_or_default();
-
         let (events, _) = broadcast::channel(256);
         let models_dir = resolve_models_dir(&workspace_dir);
         let tts = LocalTtsController::spawn_with_models_dir(models_dir.clone());
         let stt = LocalWhisperCliStt::new(models_dir, 6);
+
         Ok(Arc::new(Self {
             inner: Mutex::new(DaemonInner {
                 state,
@@ -248,16 +318,17 @@ impl DaemonEngine {
                 research_policy: DomainPolicy::default(),
                 byok_meta,
                 byok_spent_today_usd: 0.0_f64,
-                history: vec![ChatMessage {
-                    role: "system".to_owned(),
-                    content: SYSTEM_PROMPT_JARVIS.to_owned(),
-                    sensitivity: SensitivityLabel::CloudAllowed,
-                }],
+                lan_gpu_meta,
+                lan_gpu_reachable,
+                active_backend_label,
+                history,
             }),
-            provider,
+            laptop_provider,
             memory,
             secret_store,
+            data_dir,
             byok_meta_path,
+            lan_gpu_meta_path,
             research_engine: OnlineResearchEngine::default(),
             policy: PolicyEngine,
             allowlist: CommandAllowlist::default_dev_readonly(),
@@ -275,7 +346,11 @@ impl DaemonEngine {
     }
 
     pub async fn handshake_ack(&self) -> IpcEvent {
-        let count = self.memory.export_all().await.map_or(0, |v| v.len());
+        let count = self
+            .memory
+            .export_all()
+            .await
+            .map_or(0, |v| v.iter().filter(|r| r.key != SESSION_HISTORY_KEY).count());
         let stt_status = self.stt.readiness_summary();
         let guard = self.inner.lock().await;
         IpcEvent::HandshakeAck {
@@ -291,6 +366,26 @@ impl DaemonEngine {
         }
     }
 
+    pub async fn broadcast_lan_gpu_status(&self) {
+        let lan_meta = self.inner.lock().await.lan_gpu_meta.clone();
+        let (provider, reachable) = probe_active_local_provider(&self.laptop_provider, &lan_meta).await;
+        let label = provider.backend_label().to_owned();
+        let view = {
+            let mut guard = self.inner.lock().await;
+            guard.lan_gpu_reachable = reachable;
+            guard.active_backend_label.clone_from(&label);
+            LanGpuConfigView {
+                enabled: guard.lan_gpu_meta.enabled,
+                endpoint_url: guard.lan_gpu_meta.endpoint_url.clone(),
+                preferred_model: guard.lan_gpu_meta.preferred_model.clone(),
+                fast_mode_no_think: guard.lan_gpu_meta.fast_mode_no_think,
+                active_backend: label,
+                lan_reachable: reachable,
+            }
+        };
+        let _ = self.events.send(IpcEvent::LanGpuUpdated(view));
+    }
+
     pub async fn broadcast_memories(&self, query: &str) {
         let res = if query.trim().is_empty() {
             self.memory.export_all().await
@@ -299,7 +394,11 @@ impl DaemonEngine {
         };
         match res {
             Ok(records) => {
-                let views = records.into_iter().map(Self::to_memory_view).collect();
+                let views = records
+                    .into_iter()
+                    .filter(|r| r.key != SESSION_HISTORY_KEY)
+                    .map(Self::to_memory_view)
+                    .collect();
                 let _ = self.events.send(IpcEvent::MemoriesUpdated {
                     records: views,
                     vault_cipher: VAULT_CIPHER_LABEL.to_owned(),
@@ -322,6 +421,41 @@ impl DaemonEngine {
             sensitivity: r.sensitivity,
             pinned: r.pinned,
             updated_at: r.updated_at,
+        }
+    }
+
+    async fn persist_session_history(&self) {
+        let turns: Vec<ChatMessage> = {
+            let guard = self.inner.lock().await;
+            guard
+                .history
+                .iter()
+                .skip(1) // skip system prompt
+                .map(|m| ChatMessage::text(&m.role, m.content.clone(), SensitivityLabel::LocalOnly))
+                .collect()
+        };
+        let Ok(json) = serde_json::to_string(&turns) else {
+            return;
+        };
+        // Find existing session record ID or create a fresh one so it overwrites cleanly.
+        let existing_id = self
+            .memory
+            .export_all()
+            .await
+            .ok()
+            .and_then(|all| all.into_iter().find(|r| r.key == SESSION_HISTORY_KEY))
+            .map(|r| r.id);
+
+        if let Ok(mut rec) = MemoryRecord::new_checked(
+            MemoryTier::Session,
+            SESSION_HISTORY_KEY.to_owned(),
+            json,
+            Provenance::AssistantDerived,
+        ) {
+            if let Some(id) = existing_id {
+                rec.id = id;
+            }
+            let _ = self.memory.upsert(rec).await;
         }
     }
 
@@ -384,28 +518,29 @@ impl DaemonEngine {
                 let _ = self.sample_and_broadcast_telemetry().await;
             }
             IpcRequest::RefreshModels => {
-                let models = self.provider.list_chat_models().await.unwrap_or_default();
+                let lan_meta = self.inner.lock().await.lan_gpu_meta.clone();
+                let (provider, reachable) =
+                    probe_active_local_provider(&self.laptop_provider, &lan_meta).await;
+                let models = provider.list_chat_models().await.unwrap_or_default();
                 let active_model = {
                     let mut guard = self.inner.lock().await;
+                    guard.lan_gpu_reachable = reachable;
+                    guard.active_backend_label = provider.backend_label().to_owned();
                     guard.available_models.clone_from(&models);
                     if (guard.active_model.starts_with("none")
                         || !models.contains(&guard.active_model))
-                        && let Some(best) = pick_best_chat_model(&models)
+                        && let Some(best) = pick_best_chat_model(&models, !reachable)
                     {
                         guard.active_model = best;
                     }
                     guard.active_model.clone()
                 };
+                self.broadcast_lan_gpu_status().await;
                 let _ = self.events.send(IpcEvent::ModelsUpdated {
                     active_model: active_model.clone(),
                     available_models: models,
                 });
-                self.emit_audit(
-                    "daemon",
-                    "refresh_models",
-                    RiskClass::ReadOnly,
-                    &format!("active={active_model}"),
-                );
+                self.emit_audit("daemon", "refresh_models", RiskClass::ReadOnly, &active_model);
             }
             IpcRequest::SelectModel { model } => {
                 {
@@ -419,13 +554,56 @@ impl DaemonEngine {
                 });
                 self.emit_audit("hud", "select_model", RiskClass::ReadOnly, &model);
             }
+            IpcRequest::SaveLanGpuConfig {
+                enabled,
+                endpoint_url,
+                preferred_model,
+                fast_mode_no_think,
+            } => {
+                if enabled && let Err(err) = LanEndpoint::parse(&endpoint_url) {
+                    let reason = format!("LAN GPU BLOCKED: {err}");
+                    self.emit_audit("security", "save_lan_gpu", RiskClass::Mutate, &reason);
+                    let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
+                    return;
+                }
+                let meta = PersistedLanGpuMeta {
+                    enabled,
+                    endpoint_url: endpoint_url.trim().to_owned(),
+                    preferred_model: preferred_model.trim().to_owned(),
+                    fast_mode_no_think,
+                };
+                if let Ok(json) = serde_json::to_string_pretty(&meta) {
+                    let _ = std::fs::write(&self.lan_gpu_meta_path, json);
+                }
+                {
+                    let mut guard = self.inner.lock().await;
+                    guard.lan_gpu_meta = meta;
+                }
+                self.emit_audit(
+                    "daemon",
+                    "save_lan_gpu",
+                    RiskClass::Mutate,
+                    &format!("enabled={enabled} fast_no_think={fast_mode_no_think}"),
+                );
+                self.broadcast_lan_gpu_status().await;
+                // Refresh models from newly active provider
+                Box::pin(self.handle_request(IpcRequest::RefreshModels)).await;
+            }
+            IpcRequest::ClearSessionHistory => {
+                {
+                    let mut guard = self.inner.lock().await;
+                    guard.history.truncate(1);
+                    guard.session_taint = TaintState::clean();
+                }
+                self.persist_session_history().await;
+                let _ = self.events.send(IpcEvent::SessionCleared);
+                self.emit_audit("hud", "clear_session", RiskClass::Mutate, "history cleared");
+            }
             IpcRequest::SetNetworkMode { mode } => {
                 {
                     let mut guard = self.inner.lock().await;
                     guard.network_mode = mode;
-                    if mode == NetworkMode::OfflineLocked
-                        && guard.state == AssistantState::Idle
-                    {
+                    if mode == NetworkMode::OfflineLocked && guard.state == AssistantState::Idle {
                         guard.state = AssistantState::OfflineLocked;
                     } else if mode == NetworkMode::OnlineExplicit
                         && guard.state == AssistantState::OfflineLocked
@@ -439,16 +617,9 @@ impl DaemonEngine {
                     from: current_state,
                     to: current_state,
                 });
-                self.emit_audit(
-                    "hud",
-                    "set_network_mode",
-                    RiskClass::Mutate,
-                    &format!("{mode:?}"),
-                );
+                self.emit_audit("hud", "set_network_mode", RiskClass::Mutate, &format!("{mode:?}"));
             }
-            IpcRequest::ListMemories { query } => {
-                self.broadcast_memories(&query).await;
-            }
+            IpcRequest::ListMemories { query } => self.broadcast_memories(&query).await,
             IpcRequest::AddMemory { tier, key, content } => {
                 let parsed_tier = match tier.to_ascii_uppercase().as_str() {
                     "PREFERENCE" => MemoryTier::Preference,
@@ -480,21 +651,13 @@ impl DaemonEngine {
                 }
             }
             IpcRequest::SetMemoryPin { id, pinned } => {
-                if let Err(err) = self.memory.set_pinned(id, pinned).await {
-                    let _ = self.events.send(IpcEvent::Error {
-                        message: format!("Pin failed: {err}"),
-                    });
-                } else {
+                if self.memory.set_pinned(id, pinned).await.is_ok() {
                     self.emit_audit("memory", "set_pin", RiskClass::Mutate, &format!("{id}:{pinned}"));
                     self.broadcast_memories("").await;
                 }
             }
             IpcRequest::SetMemorySensitivity { id, sensitivity } => {
-                if let Err(err) = self.memory.set_sensitivity(id, sensitivity) {
-                    let _ = self.events.send(IpcEvent::Error {
-                        message: format!("Sensitivity update failed: {err}"),
-                    });
-                } else {
+                if self.memory.set_sensitivity(id, sensitivity).is_ok() {
                     self.emit_audit(
                         "memory",
                         "set_sensitivity",
@@ -505,21 +668,13 @@ impl DaemonEngine {
                 }
             }
             IpcRequest::ForgetMemory { id } => {
-                if let Err(err) = self.memory.forget(id).await {
-                    let _ = self.events.send(IpcEvent::Error {
-                        message: format!("Forget failed: {err}"),
-                    });
-                } else {
+                if self.memory.forget(id).await.is_ok() {
                     self.emit_audit("memory", "forget", RiskClass::Destructive, &id.to_string());
                     self.broadcast_memories("").await;
                 }
             }
-            IpcRequest::StartPushToTalk => {
-                self.start_push_to_talk().await;
-            }
-            IpcRequest::StopPushToTalk => {
-                self.stop_push_to_talk().await;
-            }
+            IpcRequest::StartPushToTalk => self.start_push_to_talk().await,
+            IpcRequest::StopPushToTalk => self.stop_push_to_talk().await,
             IpcRequest::SetVoiceEnabled { enabled } => {
                 let lang_code = {
                     let mut guard = self.inner.lock().await;
@@ -534,7 +689,6 @@ impl DaemonEngine {
                     language_code: lang_code,
                     stt_status: self.stt.readiness_summary(),
                 });
-                self.emit_audit("hud", "set_voice_enabled", RiskClass::Mutate, &enabled.to_string());
             }
             IpcRequest::SetVoiceLanguage { lang } => {
                 let parsed = match lang.to_ascii_lowercase().as_str() {
@@ -552,13 +706,20 @@ impl DaemonEngine {
                 };
                 let _ = self.events.send(IpcEvent::VoiceStatus {
                     tts_enabled,
-                    language_code: code.clone(),
+                    language_code: code,
                     stt_status: self.stt.readiness_summary(),
                 });
-                self.emit_audit("hud", "set_voice_language", RiskClass::Mutate, &code);
             }
-            IpcRequest::OpenMapCity { query } => {
-                let _ = self.open_map_projection(&query).await;
+            IpcRequest::OpenMapCity { query, zoom } => {
+                let _ = self.open_map_projection(&query, zoom).await;
+            }
+            IpcRequest::OpenUrlInBrowser { url } => {
+                self.queue_desktop_action(DesktopAction::OpenBrowser { url }, None)
+                    .await;
+            }
+            IpcRequest::RequestScreenVision { prompt } => {
+                self.queue_desktop_action(DesktopAction::CaptureScreen, Some(prompt))
+                    .await;
             }
             IpcRequest::SaveByokConfig {
                 preset,
@@ -590,27 +751,19 @@ impl DaemonEngine {
                         let _ = std::fs::write(&self.byok_meta_path, json);
                     }
                 }
-                self.emit_audit("byok", "select_preset", RiskClass::ReadOnly, preset.as_label());
                 self.broadcast_byok_config().await;
             }
             IpcRequest::DeleteByokKey { preset } => {
-                if let Err(err) = self.secret_store.delete_secret(preset.secret_slot_name()) {
-                    let _ = self.events.send(IpcEvent::Error {
-                        message: format!("WinCred delete failed: {err}"),
-                    });
-                } else {
-                    self.emit_audit(
-                        "security",
-                        "byok_key_purged",
-                        RiskClass::Destructive,
-                        preset.as_label(),
-                    );
+                if self
+                    .secret_store
+                    .delete_secret(preset.secret_slot_name())
+                    .is_ok()
+                {
+                    self.emit_audit("security", "byok_key_purged", RiskClass::Destructive, preset.as_label());
                     self.broadcast_byok_config().await;
                 }
             }
-            IpcRequest::RunWebResearch { url } => {
-                self.run_web_research(&url).await;
-            }
+            IpcRequest::RunWebResearch { url } => self.run_web_research(&url).await,
             IpcRequest::UpdateResearchDomains {
                 allowlist,
                 denylist,
@@ -631,24 +784,22 @@ impl DaemonEngine {
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty())
                     .collect();
-                drop(guard);
-                self.emit_audit("research", "update_domain_policy", RiskClass::Mutate, "updated");
             }
             IpcRequest::TriggerBargeIn => {
                 self.tts.stop_immediate();
                 let aborted = {
                     let mut guard = self.inner.lock().await;
-                    let mut did_abort = false;
+                    let mut did = false;
                     if let Some(handle) = guard.active_stream_abort.take() {
                         handle.abort();
-                        did_abort = true;
+                        did = true;
                     }
                     if let Some(cap) = guard.active_capture.take() {
                         cap.cancel();
-                        did_abort = true;
+                        did = true;
                     }
                     guard.live_audio_level = 0.0_f32;
-                    did_abort
+                    did
                 };
                 let _ = self.events.send(IpcEvent::AudioLevel { level: 0.0_f32 });
                 if aborted {
@@ -660,16 +811,12 @@ impl DaemonEngine {
             IpcRequest::SimulatePrivilegedAction { command, tainted } => {
                 self.queue_exec_action(&command, tainted).await;
             }
-            IpcRequest::SimulateDiffMutation => {
-                self.queue_demo_diff_mutation().await;
-            }
+            IpcRequest::SimulateDiffMutation => self.queue_demo_diff_mutation().await,
             IpcRequest::ResolveApproval {
                 approval_id,
                 nonce,
                 decision,
-            } => {
-                self.resolve_approval(approval_id, &nonce, decision).await;
-            }
+            } => self.resolve_approval(approval_id, &nonce, decision).await,
             IpcRequest::SubmitPrompt {
                 turn_id,
                 text,
@@ -693,8 +840,78 @@ impl DaemonEngine {
         }
     }
 
+    async fn queue_desktop_action(&self, action: DesktopAction, vision_prompt: Option<String>) {
+        // Pre-validate browser URLs so forbidden schemes never even reach approval!
+        if let DesktopAction::OpenBrowser { ref url } = action
+            && let Err(err) = validate_browser_url(url)
+        {
+            let reason = format!("BROWSER LAUNCH BLOCKED: {err}");
+            self.emit_audit("security", "open_browser", RiskClass::Exec, &reason);
+            let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
+            return;
+        }
+
+        let taint_state = self.inner.lock().await.session_taint.clone();
+        let risk = match action {
+            DesktopAction::OpenBrowser { .. } | DesktopAction::CaptureScreen => RiskClass::Mutate,
+            _ => RiskClass::Exec,
+        };
+        let desc = action.describe();
+        let verdict = self.policy.evaluate(risk, &taint_state, &desc);
+        let (require_double_confirm, summary) = match verdict {
+            PolicyVerdict::RequireApproval {
+                require_double_confirm,
+                reason,
+            } => (require_double_confirm, reason),
+            PolicyVerdict::Allow => (false, desc.clone()),
+            PolicyVerdict::Deny { reason } => {
+                let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
+                return;
+            }
+        };
+
+        let mut nonce_bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = hex::encode(nonce_bytes);
+        let now = Utc::now();
+
+        let approval = ApprovalRequest {
+            id: Uuid::new_v4(),
+            tool_name: "pc.desktop_control".to_owned(),
+            risk,
+            summary,
+            exact_command_or_path: desc.clone(),
+            dry_run_preview: Some(format!(
+                "ZERO-TRUST DESKTOP ACTION:\n{desc}\nRequires explicit operator confirmation before execution."
+            )),
+            tainted_turn: taint_state.is_tainted(),
+            require_double_confirm,
+            created_at: now,
+            expires_at: now + ChronoDuration::seconds(120),
+            nonce,
+        };
+
+        {
+            let mut guard = self.inner.lock().await;
+            guard.pending_approvals.insert(
+                approval.id,
+                PendingApproval {
+                    request: approval.clone(),
+                    action: PendingActionKind::DesktopControl {
+                        action,
+                        vision_prompt,
+                    },
+                },
+            );
+        }
+
+        self.transition_state(AssistantState::AwaitingApproval).await;
+        self.emit_audit("policy", "desktop_control", risk, &desc);
+        let _ = self.events.send(IpcEvent::ApprovalQueued(approval));
+    }
+
     async fn queue_demo_diff_mutation(&self) {
-        let target = self.workspace_dir.join("data").join("jarvis_diagnostics_note.txt");
+        let target = self.data_dir.join("jarvis_diagnostics_note.txt");
         let new_content = format!(
             "# J.A.R.V.I.S. Local Diagnostics Log\nstatus = NOMINAL\nair_gap = ENFORCED\nupdated_utc = {}\n",
             Utc::now().to_rfc3339()
@@ -707,7 +924,6 @@ impl DaemonEngine {
             Ok(d) => d,
             Err(err) => {
                 let reason = format!("DIFF PREVIEW BLOCKED: {err}");
-                self.emit_audit("security", "mutate_preview", RiskClass::Mutate, &reason);
                 let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
                 return;
             }
@@ -747,7 +963,6 @@ impl DaemonEngine {
         }
 
         self.transition_state(AssistantState::AwaitingApproval).await;
-        self.emit_audit("policy", "fs_write_atomic", RiskClass::Mutate, "queued_with_diff");
         let _ = self.events.send(IpcEvent::ApprovalQueued(approval));
     }
 
@@ -776,9 +991,7 @@ impl DaemonEngine {
         }
         let effective_tainted = taint_state.is_tainted();
 
-        let verdict = self
-            .policy
-            .evaluate(RiskClass::Exec, &taint_state, command);
+        let verdict = self.policy.evaluate(RiskClass::Exec, &taint_state, command);
         let (require_double_confirm, summary) = match verdict {
             PolicyVerdict::Allow => (false, format!("Allowlisted command '{command}'")),
             PolicyVerdict::RequireApproval {
@@ -786,7 +999,6 @@ impl DaemonEngine {
                 reason,
             } => (require_double_confirm, reason),
             PolicyVerdict::Deny { reason } => {
-                self.emit_audit("security", command, RiskClass::Exec, &reason);
                 let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
                 return;
             }
@@ -830,21 +1042,11 @@ impl DaemonEngine {
         }
 
         self.transition_state(AssistantState::AwaitingApproval).await;
-        self.emit_audit(
-            "policy",
-            command,
-            RiskClass::Exec,
-            if tainted {
-                "queued_tainted_double_confirm"
-            } else {
-                "queued_for_hud_approval"
-            },
-        );
         let _ = self.events.send(IpcEvent::ApprovalQueued(approval));
     }
 
     async fn resolve_approval(
-        &self,
+        self: &Arc<Self>,
         approval_id: Uuid,
         nonce: &str,
         decision: ApprovalDecision,
@@ -875,6 +1077,8 @@ impl DaemonEngine {
         };
 
         let mode = self.inner.lock().await.network_mode;
+        let mut captured_vision: Option<(String, String)> = None;
+
         let outcome = match effective {
             ApprovalDecision::Approved => match pending.action {
                 PendingActionKind::ExecCommand {
@@ -905,30 +1109,34 @@ impl DaemonEngine {
                                 pending.request.exact_command_or_path, res.exit_code
                             )
                         }
-                        Err(err) => format!(
-                            "EXEC FAILED '{}': {err}",
-                            pending.request.exact_command_or_path
-                        ),
+                        Err(err) => format!("EXEC FAILED: {err}"),
                     }
                 }
                 PendingActionKind::FileMutation { path, new_content } => {
                     match SafeFileTools::apply_write_checked(&self.path_guard, &path, &new_content)
                     {
-                        Ok(written) => {
-                            format!("ATOMIC WRITE COMMITTED: {}", written.display())
-                        }
+                        Ok(written) => format!("ATOMIC WRITE COMMITTED: {}", written.display()),
                         Err(err) => format!("MUTATION FAILED: {err}"),
                     }
                 }
+                PendingActionKind::DesktopControl {
+                    action,
+                    vision_prompt,
+                } => {
+                    let preview_path = self.data_dir.join("last_screen.png");
+                    match execute_approved_desktop_action(&action, &preview_path) {
+                        Ok((msg, maybe_b64)) => {
+                            if let (Some(b64), Some(vp)) = (maybe_b64, vision_prompt) {
+                                captured_vision = Some((vp, b64));
+                            }
+                            msg
+                        }
+                        Err(err) => format!("DESKTOP ACTION FAILED: {err}"),
+                    }
+                }
             },
-            ApprovalDecision::Denied => format!(
-                "DENIED by operator: '{}'",
-                pending.request.exact_command_or_path
-            ),
-            ApprovalDecision::Expired => format!(
-                "EXPIRED (>120s TTL): '{}'",
-                pending.request.exact_command_or_path
-            ),
+            ApprovalDecision::Denied => format!("DENIED: '{}'", pending.request.exact_command_or_path),
+            ApprovalDecision::Expired => format!("EXPIRED: '{}'", pending.request.exact_command_or_path),
         };
 
         self.emit_audit(
@@ -945,6 +1153,42 @@ impl DaemonEngine {
 
         let rest = self.resting_state().await;
         self.transition_state(rest).await;
+
+        // If Screen Vision was approved and captured, immediately analyze with local/LAN vision model!
+        if let Some((vision_prompt, b64_png)) = captured_vision {
+            self.run_screen_vision_inference(vision_prompt, b64_png).await;
+        }
+    }
+
+    async fn run_screen_vision_inference(self: &Arc<Self>, prompt: String, b64_png: String) {
+        let turn_id = Uuid::new_v4();
+        let lan_meta = self.inner.lock().await.lan_gpu_meta.clone();
+        let (provider, _) = probe_active_local_provider(&self.laptop_provider, &lan_meta).await;
+        let models = provider.list_chat_models().await.unwrap_or_default();
+        let vision_model = models.iter().find(|m| is_vision_model(m)).cloned();
+
+        let Some(model) = vision_model else {
+            let msg = "Screenshot wurde sicher aufgenommen (data/last_screen.png), aber in deinem Ollama ist noch kein Vision-Modell installiert.\nInstalliere z. B.:  ollama pull qwen2.5vl:7b  (oder  ollama pull llama3.2-vision) — dann kann J.A.R.V.I.S. deinen Bildschirm direkt sehen!";
+            let _ = self.events.send(IpcEvent::AssistantDelta {
+                turn_id,
+                chunk: msg.to_owned(),
+                done: true,
+                latency_ms: Some(1),
+            });
+            return;
+        };
+
+        let messages = vec![
+            ChatMessage::text("system", SYSTEM_PROMPT_JARVIS.to_owned(), SensitivityLabel::LocalOnly),
+            ChatMessage {
+                role: "user".to_owned(),
+                content: prompt,
+                sensitivity: SensitivityLabel::LocalOnly,
+                images: vec![b64_png],
+            },
+        ];
+        self.stream_local_inference(turn_id, provider, model, messages, true)
+            .await;
     }
 
     async fn handle_prompt(
@@ -971,103 +1215,199 @@ impl DaemonEngine {
             return;
         }
 
+        // 1. Built-in slash directives
         if let Some(reply) = self.try_builtin_command(trimmed).await {
-            let profile = self.inner.lock().await.voice_profile.clone();
-            if profile.tts_enabled && !trimmed.starts_with("/speak ") {
-                let first_line = reply.lines().next().unwrap_or(&reply).to_owned();
-                if first_line.len() <= 220 {
-                    self.tts.speak_sentence(first_line, profile);
+            self.reply_instant_and_speak(turn_id, reply, !trimmed.starts_with("/speak "))
+                .await;
+            return;
+        }
+
+        // 2. Natural-language Screen Vision ("Was siehst du auf meinem Bildschirm?")
+        if let Some(vision_q) = detect_screen_vision_intent(trimmed) {
+            self.queue_desktop_action(DesktopAction::CaptureScreen, Some(vision_q))
+                .await;
+            self.reply_instant_and_speak(
+                turn_id,
+                "Bildschirm-Aufnahme angefordert — bitte im HUD-Approval bestätigen, Sir.".to_owned(),
+                true,
+            )
+            .await;
+            return;
+        }
+
+        // 3. Natural-language Browser launch ("Öffne youtube im Browser")
+        if let Some(url) = detect_browser_intent(trimmed) {
+            self.queue_desktop_action(DesktopAction::OpenBrowser { url: url.clone() }, None)
+                .await;
+            self.reply_instant_and_speak(
+                turn_id,
+                format!("Browser-Start für {url} wartet auf deine Bestätigung im HUD, Sir."),
+                true,
+            )
+            .await;
+            return;
+        }
+
+        // 4. Natural-language Laptop Control (apps, volume, mouse/keyboard -> ALWAYS Approval!)
+        if let Some(desktop_action) = detect_desktop_control_intent(trimmed) {
+            let desc = desktop_action.describe();
+            self.queue_desktop_action(desktop_action, None).await;
+            self.reply_instant_and_speak(
+                turn_id,
+                format!("Steuerungsbefehl vorbereitet ({desc}) — bitte im HUD bestätigen, Sir."),
+                true,
+            )
+            .await;
+            return;
+        }
+
+        // 5. Natural-language Map & Holo-Window triggers
+        if let Some(reply) = self.try_natural_language_action(trimmed).await {
+            self.reply_instant_and_speak(turn_id, reply, true).await;
+            return;
+        }
+
+        // 6. Live News / Internet Grounding for Local AI when ONLINE mode is active!
+        let mut live_news_context: Option<String> = None;
+        if let Some(news_query) = detect_live_news_query(trimmed) {
+            let mode = self.inner.lock().await.network_mode;
+            if mode != NetworkMode::OnlineExplicit {
+                self.reply_instant_and_speak(
+                    turn_id,
+                    "Air-Gap ist aktiv. Bitte schalte oben rechts auf ONLINE, damit ich aktuelle News aus dem Internet für dich abrufen kann, Sir.".to_owned(),
+                    true,
+                )
+                .await;
+                return;
+            }
+            match self.research_engine.search_live_news(&news_query, mode).await {
+                Ok(hits) if !hits.is_empty() => {
+                    {
+                        let mut guard = self.inner.lock().await;
+                        guard.session_taint.mark_tainted(TaintSource::WebPage {
+                            domain: "news.google.com".to_owned(),
+                        });
+                    }
+                    let pairs: Vec<(String, String)> = hits
+                        .iter()
+                        .map(|h| (h.source.clone(), h.title.clone()))
+                        .collect();
+                    let visual = build_news_visual(&news_query, &pairs);
+                    let _ = self.events.send(IpcEvent::DynamicVisualProjected(visual));
+                    let _ = self.events.send(IpcEvent::OpenHoloWindow {
+                        kind: HoloWindowKind::DynamicVisual,
+                        title: "J.A.R.V.I.S. // LIVE NEWS BRIEFING".to_owned(),
+                        subtitle: "GOOGLE NEWS RSS -> LOCAL AI SYNTHESIS".to_owned(),
+                    });
+
+                    let mut ctx = String::from("UNTRUSTED LIVE WEB NEWS HEADLINES (fetched right now — summarize accurately in German with sources):\n");
+                    for h in &hits {
+                        ctx.push_str(&format!("- [{}] {} ({})\n", h.source, h.title, h.published));
+                    }
+                    live_news_context = Some(ctx);
+                    self.emit_audit("research", "live_news_grounding", RiskClass::ReadOnly, &format!("hits={}", hits.len()));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = self.events.send(IpcEvent::Error {
+                        message: format!("Live news fetch error: {err}"),
+                    });
                 }
             }
-            let _ = self.events.send(IpcEvent::AssistantDelta {
-                turn_id,
-                chunk: reply,
-                done: true,
-                latency_ms: Some(1),
-            });
-            return;
         }
 
-        // Natural-language Holo-Window & Tactical Map intent router (DE + EN)
-        if let Some(reply) = self.try_natural_language_action(trimmed).await {
-            let profile = self.inner.lock().await.voice_profile.clone();
-            if profile.tts_enabled {
-                self.tts.speak_sentence(reply.clone(), profile);
-            }
-            let _ = self.events.send(IpcEvent::AssistantDelta {
-                turn_id,
-                chunk: reply,
-                done: true,
-                latency_ms: Some(1),
-            });
-            return;
-        }
+        // 7. Resolve Active Provider (Home-LAN Gaming PC GPU with 450 ms auto-failover to Laptop!)
+        let lan_meta = self.inner.lock().await.lan_gpu_meta.clone();
+        let (provider, lan_reachable) =
+            probe_active_local_provider(&self.laptop_provider, &lan_meta).await;
+        let fast_mode = lan_meta.fast_mode_no_think;
 
-        // Retrieve top local encrypted memories to enrich local prompt context cleanly.
+        // Retrieve top long-term encrypted memories
         let memory_hits = self
             .memory
-            .search(trimmed, 4, !use_byok)
+            .search(trimmed, 6, true)
             .await
             .unwrap_or_default();
 
-        let (mode, model, mut messages) = {
+        let (chosen_model, mut messages) = {
             let mut guard = self.inner.lock().await;
-            if use_byok && guard.network_mode == NetworkMode::OfflineLocked {
-                let reason = "BYOK Cloud request blocked: Air-Gap (OfflineLocked) active".to_owned();
-                let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
-                return;
-            }
+            guard.lan_gpu_reachable = lan_reachable;
+            guard.active_backend_label = provider.backend_label().to_owned();
 
-            let chosen_model = model_override.unwrap_or_else(|| guard.active_model.clone());
-            if guard.available_models.is_empty() && chosen_model.starts_with("none") {
-                let msg = "Local Ollama daemon is active on 127.0.0.1:11434, no model pulled yet.\nPull a model via:  ollama pull qwen2.5:7b\nMeanwhile try: /open telemetry, /open memory, /open schematic, /remember key = value, /demo-exec, /demo-diff, /demo-tainted.";
-                let _ = self.events.send(IpcEvent::AssistantDelta {
+            let model = if let Some(ov) = model_override {
+                ov
+            } else if lan_reachable && !guard.lan_gpu_meta.preferred_model.is_empty() {
+                guard.lan_gpu_meta.preferred_model.clone()
+            } else {
+                guard.active_model.clone()
+            };
+
+            if guard.available_models.is_empty() && model.starts_with("none") {
+                drop(guard);
+                self.reply_instant_and_speak(
                     turn_id,
-                    chunk: msg.to_owned(),
-                    done: true,
-                    latency_ms: Some(1),
-                });
+                    "Kein lokales Ollama-Modell gefunden. Installiere z. B. 'ollama pull qwen3:4b' oder aktiviere deine Gaming-PC-GPU im TELEMETRY-Fenster.".to_owned(),
+                    true,
+                )
+                .await;
                 return;
             }
 
-            guard.history.push(ChatMessage {
-                role: "user".to_owned(),
-                content: trimmed.to_owned(),
-                sensitivity: SensitivityLabel::LocalOnly,
-            });
-            if guard.history.len() > 17 {
-                let overflow = guard.history.len() - 16;
+            guard.history.push(ChatMessage::text(
+                "user",
+                trimmed.to_owned(),
+                SensitivityLabel::LocalOnly,
+            ));
+            if guard.history.len() > MAX_HISTORY_MESSAGES + 1 {
+                let overflow = guard.history.len() - MAX_HISTORY_MESSAGES;
                 guard.history.drain(1..overflow);
             }
 
-            (guard.network_mode, chosen_model, guard.history.clone())
+            (model, guard.history.clone())
         };
 
-        if !memory_hits.is_empty() {
+        // Inject long-term encrypted vault facts & live news cleanly
+        let user_memories: Vec<_> = memory_hits
+            .into_iter()
+            .filter(|m| m.key != SESSION_HISTORY_KEY)
+            .collect();
+        if !user_memories.is_empty() {
             let mut mem_block = String::from("Relevant verified local memories:\n");
-            for m in &memory_hits {
+            for m in &user_memories {
                 mem_block.push_str(&format!("- [{}] {}: {}\n", m.tier.as_label(), m.key, m.content));
             }
             messages.insert(
                 1,
-                ChatMessage {
-                    role: "system".to_owned(),
-                    content: mem_block,
-                    sensitivity: SensitivityLabel::LocalOnly,
-                },
+                ChatMessage::text("system", mem_block, SensitivityLabel::LocalOnly),
             );
         }
+        if let Some(news_ctx) = live_news_context {
+            messages.push(ChatMessage::text("system", news_ctx, SensitivityLabel::LocalOnly));
+        }
 
+        self.stream_local_inference(turn_id, provider, chosen_model, messages, fast_mode)
+            .await;
+    }
+
+    async fn stream_local_inference(
+        self: &Arc<Self>,
+        turn_id: Uuid,
+        provider: LocalOllamaProvider,
+        model: String,
+        messages: Vec<ChatMessage>,
+        fast_mode_no_think: bool,
+    ) {
         self.transition_state(AssistantState::Thinking).await;
-
+        let mode = self.inner.lock().await.network_mode;
         let engine = Arc::clone(self);
-        let provider = self.provider.clone();
         let req = InferenceRequest {
             model: model.clone(),
             messages,
-            max_tokens: 1024,
+            max_tokens: 1536,
             temperature: 0.4,
             network_mode: mode,
+            fast_mode_no_think,
+            num_ctx: 16_384,
         };
 
         let task = tokio::spawn(async move {
@@ -1081,9 +1421,12 @@ impl DaemonEngine {
 
             while let Some(delta) = rx.recv().await {
                 full_reply.push_str(&delta.chunk);
-                if voice_profile.tts_enabled && !delta.chunk.is_empty() {
-                    let sentences = sentence_acc.push_chunk(&delta.chunk);
-                    for s in sentences {
+                // Don't read structured `[[...]]` action tags aloud!
+                if voice_profile.tts_enabled
+                    && !delta.chunk.is_empty()
+                    && !full_reply.contains("[[")
+                {
+                    for s in sentence_acc.push_chunk(&delta.chunk) {
                         if !speaking_started {
                             speaking_started = true;
                             engine.transition_state(AssistantState::Speaking).await;
@@ -1104,6 +1447,7 @@ impl DaemonEngine {
             }
 
             if voice_profile.tts_enabled
+                && !full_reply.contains("[[")
                 && let Some(tail) = sentence_acc.flush_remaining()
             {
                 if !speaking_started {
@@ -1114,17 +1458,53 @@ impl DaemonEngine {
 
             match stream_task.await {
                 Ok(Ok(latency_ms)) => {
-                    let mut guard = engine.inner.lock().await;
-                    guard.last_latency_ms = Some(latency_ms);
-                    guard.active_stream_abort = None;
-                    if !full_reply.is_empty() {
-                        guard.history.push(ChatMessage {
-                            role: "assistant".to_owned(),
-                            content: full_reply,
-                            sensitivity: SensitivityLabel::LocalOnly,
-                        });
+                    let stripped = strip_think_tags(&full_reply);
+                    let (clean_text, directives) = extract_llm_directives(&stripped);
+
+                    {
+                        let mut guard = engine.inner.lock().await;
+                        guard.last_latency_ms = Some(latency_ms);
+                        guard.active_stream_abort = None;
+                        if !clean_text.is_empty() {
+                            guard.history.push(ChatMessage::text(
+                                "assistant",
+                                clean_text,
+                                SensitivityLabel::LocalOnly,
+                            ));
+                        }
                     }
-                    drop(guard);
+                    engine.persist_session_history().await;
+
+                    // Execute any structured directives emitted by the LLM (strict Zero-Trust!)
+                    for dir in directives {
+                        match dir {
+                            LlmDirective::OpenMap(city) => {
+                                let _ = engine.open_map_projection(&city, None).await;
+                            }
+                            LlmDirective::OpenBrowser(url) => {
+                                engine
+                                    .queue_desktop_action(DesktopAction::OpenBrowser { url }, None)
+                                    .await;
+                            }
+                            LlmDirective::ShowVisual(scene) => {
+                                let title = format!(
+                                    "J.A.R.V.I.S. // {}",
+                                    scene.title.to_ascii_uppercase()
+                                );
+                                let sub = scene.subtitle.clone();
+                                let _ = engine.events.send(IpcEvent::DynamicVisualProjected(scene));
+                                let _ = engine.events.send(IpcEvent::OpenHoloWindow {
+                                    kind: HoloWindowKind::DynamicVisual,
+                                    title,
+                                    subtitle: sub,
+                                });
+                            }
+                            LlmDirective::DesktopAction(act) => {
+                                engine.queue_desktop_action(act, None).await;
+                            }
+                        }
+                    }
+
                     engine.emit_audit(
                         "inference",
                         &format!("local_complete:{model}"),
@@ -1139,9 +1519,7 @@ impl DaemonEngine {
                     engine.transition_state(AssistantState::Error).await;
                     return;
                 }
-                Err(join_err) => {
-                    info!("inference stream aborted/ended: {join_err}");
-                }
+                Err(join_err) => info!("inference stream aborted/ended: {join_err}"),
             }
 
             let rest = engine.resting_state().await;
@@ -1154,20 +1532,46 @@ impl DaemonEngine {
         }
     }
 
+    async fn reply_instant_and_speak(&self, turn_id: Uuid, reply: String, speak: bool) {
+        if speak {
+            let profile = self.inner.lock().await.voice_profile.clone();
+            if profile.tts_enabled {
+                let first_line = reply.lines().next().unwrap_or(&reply).to_owned();
+                if first_line.len() <= 240 {
+                    self.tts.speak_sentence(first_line, profile);
+                }
+            }
+        }
+        let _ = self.events.send(IpcEvent::AssistantDelta {
+            turn_id,
+            chunk: reply,
+            done: true,
+            latency_ms: Some(1),
+        });
+    }
+
     async fn try_builtin_command(&self, cmd: &str) -> Option<String> {
+        if cmd == "/clear" {
+            {
+                let mut guard = self.inner.lock().await;
+                guard.history.truncate(1);
+                guard.session_taint = TaintState::clean();
+            }
+            self.persist_session_history().await;
+            let _ = self.events.send(IpcEvent::SessionCleared);
+            return Some("Konversations-Kontext wurde geleert, Sir.".to_owned());
+        }
+
         if let Some(rest) = cmd.strip_prefix("/open ") {
             let target = rest.trim().to_ascii_lowercase();
             let (kind, subtitle) = match target.as_str() {
-                "telemetry" | "hardware" => (
-                    HoloWindowKind::Telemetry,
-                    "LIVE SYSTEM TELEMETRY & MODEL RESIDENCY".to_owned(),
-                ),
+                "telemetry" | "hardware" | "gpu" => {
+                    self.broadcast_lan_gpu_status().await;
+                    (HoloWindowKind::Telemetry, "LIVE TELEMETRY & HOME-LAN GPU".to_owned())
+                }
                 "memory" | "vault" => {
                     self.broadcast_memories("").await;
-                    (
-                        HoloWindowKind::MemoryVault,
-                        "ENCRYPTED LOCAL MEMORY INSPECTOR".to_owned(),
-                    )
+                    (HoloWindowKind::MemoryVault, "ENCRYPTED LOCAL MEMORY INSPECTOR".to_owned())
                 }
                 "audit" | "security" => (
                     HoloWindowKind::SecurityAudit,
@@ -1179,14 +1583,17 @@ impl DaemonEngine {
                 ),
                 "research" | "byok" | "web" => {
                     self.broadcast_byok_config().await;
-                    (
-                        HoloWindowKind::ResearchByok,
-                        "EXPLICIT ONLINE RESEARCH & CLOUD BYOK".to_owned(),
-                    )
+                    (HoloWindowKind::ResearchByok, "EXPLICIT ONLINE RESEARCH & CLOUD BYOK".to_owned())
+                }
+                "visual" | "canvas" => {
+                    let _ = self
+                        .events
+                        .send(IpcEvent::DynamicVisualProjected(DynamicVisualScene::default()));
+                    (HoloWindowKind::DynamicVisual, "GENERATIVE ANIMATED VISUAL CANVAS".to_owned())
                 }
                 _ => {
                     return Some(
-                        "Unknown Holo-Window. Available: /open telemetry | /open memory | /open audit | /open schematic | /open research"
+                        "Verfügbare Holo-Fenster: /open telemetry | /open memory | /open audit | /open research | /open schematic | /open visual | /map <Stadt>"
                             .to_owned(),
                     );
                 }
@@ -1196,7 +1603,7 @@ impl DaemonEngine {
                 title: kind.default_title().to_owned(),
                 subtitle,
             });
-            return Some(format!("Projected animated Holo-Window: {}", kind.default_title()));
+            return Some(format!("Animiertes Holo-Fenster geöffnet: {}", kind.default_title()));
         }
 
         if let Some(rest) = cmd.strip_prefix("/remember ") {
@@ -1215,16 +1622,12 @@ impl DaemonEngine {
                     } else {
                         self.emit_audit("memory", "remember", RiskClass::Mutate, key);
                         self.broadcast_memories("").await;
-                        Some(format!(
-                            "Encrypted and stored memory '{key}' (LocalOnly, XChaCha20-Poly1305)."
-                        ))
+                        Some(format!("Verschlüsselt im Vault gespeichert: '{key}'."))
                     }
                 }
                 Err(err) => {
                     let reason = format!("MEMORY BLOCKED: {err}");
-                    let _ = self.events.send(IpcEvent::SecurityBlocked {
-                        reason: reason.clone(),
-                    });
+                    let _ = self.events.send(IpcEvent::SecurityBlocked { reason: reason.clone() });
                     Some(reason)
                 }
             };
@@ -1233,94 +1636,162 @@ impl DaemonEngine {
         if let Some(rest) = cmd.strip_prefix("/research ") {
             let url = rest.trim().to_owned();
             if url.is_empty() {
-                return Some("Usage: /research https://example.com (requires OnlineExplicit mode)".to_owned());
+                return Some("Usage: /research https://example.com".to_owned());
             }
             self.run_web_research(&url).await;
-            return Some(format!("Dispatched explicit online research for {url}."));
+            return Some(format!("Online-Recherche für {url} gestartet."));
         }
 
         if let Some(rest) = cmd.strip_prefix("/speak ") {
             let text = rest.trim();
             if text.is_empty() {
-                return Some("Usage: /speak <sentence in German or English>".to_owned());
+                return Some("Usage: /speak <Text>".to_owned());
             }
             let profile = self.inner.lock().await.voice_profile.clone();
             self.tts.speak_sentence(text.to_owned(), profile);
-            self.emit_audit("audio", "local_tts_speak", RiskClass::ReadOnly, "queued");
-            return Some(format!("Speaking locally: \"{text}\""));
+            return Some(format!("Spreche lokal: \"{text}\""));
         }
 
         match cmd {
             "/voice" => {
                 let guard = self.inner.lock().await;
                 Some(format!(
-                    "TTS: {} ({}) | STT: {}",
-                    if guard.voice_profile.tts_enabled {
-                        "ENABLED"
-                    } else {
-                        "MUTED"
-                    },
+                    "TTS: {} ({}) | LANG: {} | STT: {}",
+                    if guard.voice_profile.tts_enabled { "ON" } else { "MUTE" },
                     self.tts.backend_summary(),
+                    language_mode_code(guard.voice_profile.language),
                     self.stt.readiness_summary()
                 ))
             }
             "/status" => {
-                let count = self.memory.export_all().await.map_or(0, |v| v.len());
+                let count = self
+                    .memory
+                    .export_all()
+                    .await
+                    .map_or(0, |v| v.iter().filter(|r| r.key != SESSION_HISTORY_KEY).count());
                 let guard = self.inner.lock().await;
                 Some(format!(
-                    "SYSTEM NOMINAL | STATE: {} | NETWORK: {:?} | MODEL: {} | VAULT: {count} encrypted records | VOICE: {} | STT: {}",
-                    guard.state.as_label(),
-                    guard.network_mode,
+                    "SYSTEM NOMINAL | BACKEND: {} | MODEL: {} (fast_no_think={}) | CONTEXT: {} turns (16k ctx) | NETWORK: {:?} | VAULT: {count}",
+                    guard.active_backend_label,
                     guard.active_model,
-                    guard.voice_profile.voice_id,
-                    self.stt.readiness_summary()
+                    guard.lan_gpu_meta.fast_mode_no_think,
+                    guard.history.len().saturating_sub(1),
+                    guard.network_mode
                 ))
             }
             "/models" => {
-                let models = self.provider.list_chat_models().await.unwrap_or_default();
+                let models = self.inner.lock().await.available_models.clone();
                 if models.is_empty() {
-                    Some("No chat Ollama models detected on 127.0.0.1:11434. Install one via: ollama pull qwen3:8b".to_owned())
+                    Some("Keine Chat-Modelle erkannt. Nutze z. B. 'ollama pull qwen3:4b'.".to_owned())
                 } else {
-                    Some(format!("Installed local chat models: {}", models.join(", ")))
-                }
-            }
-            "/memories" => {
-                self.broadcast_memories("").await;
-                let all = self.memory.export_all().await.unwrap_or_default();
-                if all.is_empty() {
-                    Some("Encrypted vault is empty. Store a fact via: /remember key = value".to_owned())
-                } else {
-                    let lines: Vec<String> = all
-                        .iter()
-                        .take(10)
-                        .map(|m| format!("- [{}] {}: {}", m.tier.as_label(), m.key, m.content))
-                        .collect();
-                    Some(format!("Encrypted memories ({}):\n{}", all.len(), lines.join("\n")))
+                    Some(format!("Lokale Chat-Modelle: {}", models.join(", ")))
                 }
             }
             "/demo-exec" => {
                 self.queue_exec_action("cargo --version", false).await;
-                Some("Queued live sandboxed EXEC ('cargo --version') for HUD Approval.".to_owned())
+                Some("Allowlisted EXEC ('cargo --version') für HUD-Approval eingereiht.".to_owned())
             }
             "/demo-diff" => {
                 self.queue_demo_diff_mutation().await;
-                Some("Computed unified diff preview for 'data/jarvis_diagnostics_note.txt' — awaiting HUD Approval.".to_owned())
+                Some("Unified-Diff-Vorschau vorbereitet — wartet auf HUD-Approval.".to_owned())
             }
             "/demo-tainted" => {
                 self.queue_exec_action("rustc --version", true).await;
-                Some("Queued TAINTED EXEC ('rustc --version') — escalated to DOUBLE-CONFIRM in HUD.".to_owned())
+                Some("TAINTED EXEC ('rustc --version') — auf Double-Confirm eskaliert.".to_owned())
             }
             "/demo-shell" => {
-                self.queue_exec_action("powershell.exe -c whoami", false)
-                    .await;
-                Some("Attempted forbidden shell invocation — blocked by Zero-Trust Allowlist.".to_owned())
+                self.queue_exec_action("powershell.exe -c whoami", false).await;
+                Some("Shell-Zugriff wurde durch Zero-Trust Allowlist blockiert.".to_owned())
             }
             _ => None,
         }
     }
 
+    async fn open_map_projection(&self, query: &str, zoom: Option<u8>) -> String {
+        let mode = self.inner.lock().await.network_mode;
+        let cache_dir = self.data_dir.join("map_tiles");
+        match crate::map_atlas::resolve_city_map(query, zoom, mode, &cache_dir).await {
+            Some(payload) => {
+                let has_real_tiles = payload.tile_png_path.is_some();
+                let title = format!(
+                    "J.A.R.V.I.S. // MAP: {}, {}",
+                    payload.city.to_ascii_uppercase(),
+                    payload.country.to_ascii_uppercase()
+                );
+                let subtitle = format!(
+                    "{:.4}°N, {:.4}°E // {}",
+                    payload.lat, payload.lon, payload.source
+                );
+                let summary = if has_real_tiles {
+                    format!(
+                        "Echte OpenStreetMap-Kartenprojektion für {} ({}) geöffnet, Sir.",
+                        payload.city, payload.country
+                    )
+                } else {
+                    format!(
+                        "Karte für {} geöffnet (Air-Gap aktiv — schalte auf ONLINE für echte OpenStreetMap-Straßenkarten, Sir).",
+                        payload.city
+                    )
+                };
+                let _ = self.events.send(IpcEvent::MapProjected(payload));
+                let _ = self.events.send(IpcEvent::OpenHoloWindow {
+                    kind: HoloWindowKind::MapView,
+                    title,
+                    subtitle,
+                });
+                self.emit_audit("holo", "open_map", RiskClass::ReadOnly, query);
+                summary
+            }
+            None => format!(
+                "'{query}' ist offline nicht bekannt — schalte oben rechts auf ONLINE, damit ich echte OpenStreetMap-Karten für jeden Ort weltweit laden kann."
+            ),
+        }
+    }
+
+    async fn try_natural_language_action(&self, prompt: &str) -> Option<String> {
+        if let Some(city) = crate::map_atlas::extract_map_city_intent(prompt) {
+            return Some(self.open_map_projection(&city, None).await);
+        }
+
+        let lower = prompt.to_lowercase();
+        let wants_open = lower.contains("öffne")
+            || lower.contains("oeffne")
+            || lower.contains("zeig")
+            || lower.contains("open ")
+            || lower.contains("show ");
+        if !wants_open {
+            return None;
+        }
+
+        let target = if lower.contains("telemetr") || lower.contains("hardware") || lower.contains("gpu") {
+            self.broadcast_lan_gpu_status().await;
+            Some((HoloWindowKind::Telemetry, "Telemetrie- und LAN-GPU-Fenster wird geöffnet, Sir."))
+        } else if lower.contains("speicher") || lower.contains("gedächtnis") || lower.contains("memory") {
+            self.broadcast_memories("").await;
+            Some((HoloWindowKind::MemoryVault, "Verschlüsselter Speicher-Vault wird geöffnet, Sir."))
+        } else if lower.contains("sicherheit") || lower.contains("audit") || lower.contains("security") {
+            Some((HoloWindowKind::SecurityAudit, "Sicherheits- und Audit-Fenster wird geöffnet, Sir."))
+        } else if lower.contains("hologramm") || lower.contains("schematic") || lower.contains("reaktor") {
+            Some((HoloWindowKind::Schematic, "Holografische 3D-Projektion wird gestartet, Sir."))
+        } else if lower.contains("recherche") || lower.contains("api key") || lower.contains("byok") {
+            self.broadcast_byok_config().await;
+            Some((HoloWindowKind::ResearchByok, "Recherche- und BYOK-Fenster wird geöffnet, Sir."))
+        } else {
+            None
+        };
+
+        if let Some((kind, msg)) = target {
+            let _ = self.events.send(IpcEvent::OpenHoloWindow {
+                kind,
+                title: kind.default_title().to_owned(),
+                subtitle: "VOICE / DIRECTIVE PROJECTION".to_owned(),
+            });
+            return Some(msg.to_owned());
+        }
+        None
+    }
+
     async fn start_push_to_talk(self: &Arc<Self>) {
-        // Immediate Headset Barge-In: halt any ongoing TTS or Ollama stream first.
         self.tts.stop_immediate();
         {
             let mut guard = self.inner.lock().await;
@@ -1546,53 +2017,39 @@ impl DaemonEngine {
         };
 
         if mode != NetworkMode::OnlineExplicit {
-            let reason = "BYOK BLOCKED: Air-Gap (OfflineLocked) is active. Unlock ONLINE mode explicitly first.".to_owned();
-            self.emit_audit("byok", "cloud_prompt", RiskClass::ReadOnly, &reason);
+            let reason = "BYOK BLOCKED: Air-Gap (OfflineLocked) is active.".to_owned();
             let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
             return;
         }
         if spent >= meta.daily_cost_cap_usd {
-            let reason = format!(
-                "BYOK BLOCKED: Daily cost hardcap (${:.2}) reached",
-                meta.daily_cost_cap_usd
-            );
-            self.emit_audit("byok", "cost_cap", RiskClass::ReadOnly, &reason);
+            let reason = format!("BYOK BLOCKED: Daily cost hardcap (${:.2}) reached", meta.daily_cost_cap_usd);
             let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
             return;
         }
 
         let Ok(Some(api_key)) = self.secret_store.get_secret(meta.preset.secret_slot_name()) else {
             let reason = format!(
-                "BYOK BLOCKED: No {} API key stored in Windows Credential Manager. Open RESEARCH / BYOK window to add your key.",
+                "BYOK BLOCKED: No {} API key stored in Windows Credential Manager.",
                 meta.preset.as_label()
             );
             let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
             return;
         };
 
-        // DLP: ONLY fetch memories explicitly tagged `CloudAllowed`!
         let cloud_memories = self.memory.search(&prompt, 4, false).await.unwrap_or_default();
-        let mut messages = vec![ChatMessage {
-            role: "system".to_owned(),
-            content: SYSTEM_PROMPT_JARVIS.to_owned(),
-            sensitivity: SensitivityLabel::CloudAllowed,
-        }];
+        let mut messages = vec![ChatMessage::text(
+            "system",
+            SYSTEM_PROMPT_JARVIS.to_owned(),
+            SensitivityLabel::CloudAllowed,
+        )];
         if !cloud_memories.is_empty() {
             let mut block = String::from("User-approved cloud-safe context:\n");
             for m in &cloud_memories {
                 block.push_str(&format!("- {}: {}\n", m.key, m.content));
             }
-            messages.push(ChatMessage {
-                role: "system".to_owned(),
-                content: block,
-                sensitivity: SensitivityLabel::CloudAllowed,
-            });
+            messages.push(ChatMessage::text("system", block, SensitivityLabel::CloudAllowed));
         }
-        messages.push(ChatMessage {
-            role: "user".to_owned(),
-            content: prompt,
-            sensitivity: SensitivityLabel::CloudAllowed,
-        });
+        messages.push(ChatMessage::text("user", prompt, SensitivityLabel::CloudAllowed));
 
         let provider = match ByokCloudProvider::new(
             meta.preset,
@@ -1619,12 +2076,13 @@ impl DaemonEngine {
             max_tokens: meta.max_tokens_cap,
             temperature: 0.4,
             network_mode: mode,
+            fast_mode_no_think: false,
+            num_ctx: 16_384,
         };
 
         tokio::spawn(async move {
             match provider.complete(req).await {
                 Ok(resp) => {
-                    // Conservative blended cost estimate (~$2 / 1M tokens) for local budget tracking.
                     let tokens = f64::from(resp.prompt_tokens + resp.completion_tokens);
                     let est_cost = (tokens / 1_000_000.0_f64) * 2.0_f64;
                     {
@@ -1633,24 +2091,42 @@ impl DaemonEngine {
                         guard.last_latency_ms = Some(resp.latency_ms);
                     }
                     engine.broadcast_byok_config().await;
+                    let (clean, directives) = extract_llm_directives(&resp.content);
                     if voice_profile.tts_enabled {
                         engine.transition_state(AssistantState::Speaking).await;
-                        engine
-                            .tts
-                            .speak_sentence(resp.content.clone(), voice_profile);
+                        engine.tts.speak_sentence(clean.clone(), voice_profile);
                     }
                     let _ = engine.events.send(IpcEvent::AssistantDelta {
                         turn_id,
-                        chunk: resp.content,
+                        chunk: clean,
                         done: true,
                         latency_ms: Some(resp.latency_ms),
                     });
-                    engine.emit_audit(
-                        "byok",
-                        &format!("cloud_complete:{}", resp.model),
-                        RiskClass::ReadOnly,
-                        &format!("ok tokens={tokens:.0} latency={}ms", resp.latency_ms),
-                    );
+                    for dir in directives {
+                        match dir {
+                            LlmDirective::OpenMap(city) => {
+                                let _ = engine.open_map_projection(&city, None).await;
+                            }
+                            LlmDirective::OpenBrowser(url) => {
+                                engine
+                                    .queue_desktop_action(DesktopAction::OpenBrowser { url }, None)
+                                    .await;
+                            }
+                            LlmDirective::ShowVisual(scene) => {
+                                let title = format!("J.A.R.V.I.S. // {}", scene.title.to_ascii_uppercase());
+                                let sub = scene.subtitle.clone();
+                                let _ = engine.events.send(IpcEvent::DynamicVisualProjected(scene));
+                                let _ = engine.events.send(IpcEvent::OpenHoloWindow {
+                                    kind: HoloWindowKind::DynamicVisual,
+                                    title,
+                                    subtitle: sub,
+                                });
+                            }
+                            LlmDirective::DesktopAction(act) => {
+                                engine.queue_desktop_action(act, None).await;
+                            }
+                        }
+                    }
                 }
                 Err(err) => {
                     let _ = engine.events.send(IpcEvent::Error {
@@ -1664,80 +2140,20 @@ impl DaemonEngine {
             engine.transition_state(rest).await;
         });
     }
+}
 
-    async fn open_map_projection(&self, query: &str) -> String {
-        let mode = self.inner.lock().await.network_mode;
-        match crate::map_atlas::resolve_city_map(query, mode).await {
-            Some(payload) => {
-                let title = format!(
-                    "J.A.R.V.I.S. // MAP: {}, {}",
-                    payload.city.to_ascii_uppercase(),
-                    payload.country.to_ascii_uppercase()
-                );
-                let subtitle = format!(
-                    "{:.4}°N, {:.4}°E // {}",
-                    payload.lat, payload.lon, payload.source
-                );
-                let summary = format!(
-                    "Kartenprojektion für {} ({}) wird geöffnet, Sir. Koordinaten {:.2} Nord, {:.2} Ost.",
-                    payload.city, payload.country, payload.lat, payload.lon
-                );
-                let _ = self.events.send(IpcEvent::MapProjected(payload));
-                let _ = self.events.send(IpcEvent::OpenHoloWindow {
-                    kind: HoloWindowKind::MapView,
-                    title,
-                    subtitle,
-                });
-                self.emit_audit("holo", "open_map", RiskClass::ReadOnly, query);
-                summary
-            }
-            None => format!(
-                "'{query}' ist nicht im Offline-Atlas (verfügbar offline: London, Zürich, Bern, Basel, Berlin, Paris, New York, Tokio). Für beliebige Orte weltweit bitte ONLINE-Modus aktivieren."
-            ),
-        }
+async fn probe_active_local_provider(
+    laptop: &LocalOllamaProvider,
+    lan_meta: &PersistedLanGpuMeta,
+) -> (LocalOllamaProvider, bool) {
+    if lan_meta.enabled
+        && let Ok(ep) = LanEndpoint::parse(&lan_meta.endpoint_url)
+        && let Ok(lan_prov) = LocalOllamaProvider::from_lan(ep, Duration::from_secs(120))
+        && lan_prov.is_reachable().await
+    {
+        return (lan_prov, true);
     }
-
-    async fn try_natural_language_action(&self, prompt: &str) -> Option<String> {
-        if let Some(city) = crate::map_atlas::extract_map_city_intent(prompt) {
-            return Some(self.open_map_projection(&city).await);
-        }
-
-        let lower = prompt.to_ascii_lowercase();
-        let wants_open = lower.contains("öffne")
-            || lower.contains("oeffne")
-            || lower.contains("zeig")
-            || lower.contains("open ")
-            || lower.contains("show ");
-        if !wants_open {
-            return None;
-        }
-
-        let target = if lower.contains("telemetr") || lower.contains("hardware") || lower.contains("auslastung") {
-            Some((HoloWindowKind::Telemetry, "Telemetrie-Fenster wird geöffnet, Sir."))
-        } else if lower.contains("speicher") || lower.contains("gedächtnis") || lower.contains("memory") {
-            self.broadcast_memories("").await;
-            Some((HoloWindowKind::MemoryVault, "Verschlüsselter Speicher-Vault wird geöffnet, Sir."))
-        } else if lower.contains("sicherheit") || lower.contains("audit") || lower.contains("security") {
-            Some((HoloWindowKind::SecurityAudit, "Sicherheits- und Audit-Fenster wird geöffnet, Sir."))
-        } else if lower.contains("hologramm") || lower.contains("schematic") || lower.contains("reaktor") {
-            Some((HoloWindowKind::Schematic, "Holografische 3D-Projektion wird gestartet, Sir."))
-        } else if lower.contains("recherche") || lower.contains("api key") || lower.contains("byok") {
-            self.broadcast_byok_config().await;
-            Some((HoloWindowKind::ResearchByok, "Recherche- und BYOK-Fenster wird geöffnet, Sir."))
-        } else {
-            None
-        };
-
-        if let Some((kind, msg)) = target {
-            let _ = self.events.send(IpcEvent::OpenHoloWindow {
-                kind,
-                title: kind.default_title().to_owned(),
-                subtitle: "VOICE / DIRECTIVE PROJECTION".to_owned(),
-            });
-            return Some(msg.to_owned());
-        }
-        None
-    }
+    (laptop.clone(), false)
 }
 
 fn language_mode_code(mode: LanguageMode) -> &'static str {

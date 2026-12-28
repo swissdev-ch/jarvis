@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Color32, CornerRadius, FontId, Key, Stroke, Vec2};
 use jarvis_core::{
-    ApprovalDecision, ApprovalRequest, AssistantState, ByokConfigView, HoloWindowKind, IpcEvent,
-    IpcRequest, MapLocationPayload, MemoryItemView, NetworkMode, ResearchResultView,
-    TelemetrySnapshot,
+    ApprovalDecision, ApprovalRequest, AssistantState, ByokConfigView, DynamicVisualScene,
+    HoloWindowKind, IpcEvent, IpcRequest, LanGpuConfigView, MapLocationPayload, MemoryItemView,
+    NetworkMode, ResearchResultView, TelemetrySnapshot,
 };
 use jarvis_tools_pc::TelemetryCollector;
 use uuid::Uuid;
@@ -138,9 +138,11 @@ struct JarvisHudApp {
     memories: Vec<MemoryItemView>,
     vault_cipher: String,
     byok_config: ByokConfigView,
+    lan_gpu_config: LanGpuConfigView,
     use_byok_route: bool,
     research_results: Vec<ResearchResultView>,
     active_map: MapLocationPayload,
+    dynamic_visual: DynamicVisualScene,
     window_icon: Option<Arc<egui::IconData>>,
     tts_enabled: bool,
     voice_language: String,
@@ -199,9 +201,11 @@ impl JarvisHudApp {
             memories: Vec::new(),
             vault_cipher: "XChaCha20-Poly1305".to_owned(),
             byok_config: ByokConfigView::default(),
+            lan_gpu_config: LanGpuConfigView::default(),
             use_byok_route: false,
             research_results: Vec::new(),
             active_map: MapLocationPayload::default(),
+            dynamic_visual: DynamicVisualScene::default(),
             window_icon,
             tts_enabled: true,
             voice_language: "DE".to_owned(),
@@ -336,6 +340,23 @@ impl JarvisHudApp {
             IpcEvent::MapProjected(payload) => {
                 self.holo_windows.map_query_input.clone_from(&payload.city);
                 self.active_map = payload;
+            }
+            IpcEvent::DynamicVisualProjected(scene) => {
+                self.dynamic_visual = scene;
+            }
+            IpcEvent::LanGpuUpdated(cfg) => {
+                self.holo_windows.sync_lan_gpu_form(&cfg);
+                self.lan_gpu_config = cfg;
+            }
+            IpcEvent::SessionCleared => {
+                self.transcript.clear();
+                self.transcript.push(TranscriptEntry {
+                    turn_id: None,
+                    speaker: "SYS".to_owned(),
+                    color: CYAN_CORE,
+                    text: "Konversation geleert — neues 16k-Kontextfenster aktiv.".to_owned(),
+                    meta: None,
+                });
             }
             IpcEvent::TranscriptSubmitted { text } => {
                 self.transcript.push(TranscriptEntry {
@@ -732,16 +753,18 @@ impl eframe::App for JarvisHudApp {
             self.last_local_poll = Instant::now();
         }
 
-        // ==================== MODE 1: PURE VOICE CORE (ONLY THE RING!) ====================
+        // ==================== MODE 1: PURE VOICE CORE (ONLY THE RING + FULL WRAPPED SUBTITLE!) ====================
         if self.view_mode == HudViewMode::VoiceCoreOnly {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(OLED_BLACK))
                 .show(ctx, |ui| {
                     let avail = ui.available_size();
-                    let ring_size = avail.x.min(avail.y).clamp(240.0_f32, 460.0_f32);
+                    let ring_size = (avail.y * 0.56_f32)
+                        .min(avail.x * 0.52_f32)
+                        .clamp(220.0_f32, 400.0_f32);
 
                     ui.vertical_centered(|ui| {
-                        let top_pad = ((avail.y - ring_size - 48.0_f32) * 0.5_f32).max(12.0_f32);
+                        let top_pad = ((avail.y - ring_size) * 0.24_f32).max(16.0_f32);
                         ui.add_space(top_pad);
                         draw_jarvis_core(
                             ui,
@@ -753,21 +776,40 @@ impl eframe::App for JarvisHudApp {
                             self.is_animating(),
                         );
 
-                        // Subtle single-line whisper only if J.A.R.V.I.S. has a recent line
+                        // Full, cleanly wrapped & scrollable subtitle below the core (zero truncation!)
                         if let Some(last) = self
                             .transcript
                             .iter()
                             .rev()
                             .find(|e| e.speaker == "J.A.R.V.I.S.")
                         {
-                            let snippet: String = last.text.chars().take(110).collect();
-                            ui.add_space(12.0_f32);
-                            ui.label(
-                                egui::RichText::new(snippet)
-                                    .monospace()
-                                    .size(11.5_f32)
-                                    .color(Color32::from_rgba_unmultiplied(0xD6, 0xF4, 0xFF, 165)),
-                            );
+                            let box_w = avail.x.min(780.0_f32);
+                            let box_h = (avail.y - ring_size - top_pad - 36.0_f32).max(90.0_f32);
+                            let left_pad = ((avail.x - box_w) * 0.5_f32).max(16.0_f32);
+                            ui.add_space(16.0_f32);
+                            ui.horizontal(|ui| {
+                                ui.add_space(left_pad);
+                                ui.vertical(|ui| {
+                                    ui.set_width(box_w);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("voice_core_full_subtitle")
+                                        .max_height(box_h)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&last.text)
+                                                        .monospace()
+                                                        .size(12.0_f32)
+                                                        .color(Color32::from_rgba_unmultiplied(
+                                                            0xE2, 0xF7, 0xFF, 220,
+                                                        )),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                });
+                            });
                         }
                     });
 
@@ -869,12 +911,12 @@ impl eframe::App for JarvisHudApp {
 
                         // Dynamic Animated Holo-Window Launchers (real separate OS windows!)
                         for (kind, lbl) in [
-                            (HoloWindowKind::Telemetry, "TELEMETRY"),
+                            (HoloWindowKind::Telemetry, "TELEMETRY/GPU"),
                             (HoloWindowKind::MemoryVault, "MEMORY"),
                             (HoloWindowKind::SecurityAudit, "SECURITY"),
                             (HoloWindowKind::ResearchByok, "RESEARCH/BYOK"),
                             (HoloWindowKind::MapView, "MAP"),
-                            (HoloWindowKind::Schematic, "SCHEMATIC"),
+                            (HoloWindowKind::DynamicVisual, "VISUAL"),
                         ] {
                             let active = self.holo_windows.is_open(kind);
                             let col = if active { CYAN_BRIGHT } else { SLATE_MUTED };
@@ -1074,16 +1116,30 @@ impl eframe::App for JarvisHudApp {
                         }
                         if ui
                             .small_button(
-                                egui::RichText::new("STOP")
+                                egui::RichText::new("SCREEN")
                                     .monospace()
-                                    .size(10.5_f32)
+                                    .size(10.0_f32)
                                     .color(AMBER_STARK),
                             )
                             .clicked()
                             && self.ipc_connected
                         {
-                            self.ptt_active = false;
-                            let _ = self.bridge.send(IpcRequest::TriggerBargeIn);
+                            let _ = self.bridge.send(IpcRequest::RequestScreenVision {
+                                prompt: "Beschreibe kurz, was auf meinem Bildschirm zu sehen ist."
+                                    .to_owned(),
+                            });
+                        }
+                        if ui
+                            .small_button(
+                                egui::RichText::new("CLEAR")
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(SLATE_MUTED),
+                            )
+                            .clicked()
+                            && self.ipc_connected
+                        {
+                            let _ = self.bridge.send(IpcRequest::ClearSessionHistory);
                         }
                     });
                 });
@@ -1106,15 +1162,14 @@ impl eframe::App for JarvisHudApp {
                             self.is_animating(),
                         );
 
-                        // Minimal single-line hardware & voice whisper
+                        // Minimal single-line hardware & backend whisper
                         ui.label(
                             egui::RichText::new(format!(
-                                "RAM {}/{} MB  ·  CPU {:.0}%  ·  MODEL {}  ·  VAULT {}  ·  STT {}",
+                                "{}  ·  RAM {}/{} MB  ·  MODEL {}  ·  STT {}",
+                                self.lan_gpu_config.active_backend,
                                 self.telemetry.ram_used_mb,
                                 self.telemetry.ram_total_mb,
-                                self.telemetry.cpu_usage_pct,
                                 self.active_model,
-                                self.memories.len(),
                                 self.stt_status
                             ))
                             .monospace()
@@ -1185,8 +1240,10 @@ impl eframe::App for JarvisHudApp {
             audit_lines: &self.audit_lines,
             pending_approvals: &self.pending_approvals,
             byok_config: &self.byok_config,
+            lan_gpu_config: &self.lan_gpu_config,
             research_results: &self.research_results,
             active_map: &self.active_map,
+            dynamic_visual: &self.dynamic_visual,
             window_icon: self.window_icon.clone(),
             started_at: self.started_at,
         };

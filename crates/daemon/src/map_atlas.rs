@@ -1,28 +1,163 @@
-//! Offline-First Tactical City Atlas + optional Online OpenStreetMap Nominatim lookup.
+//! Real OpenStreetMap Tile Map Projection + Stark OLED Dark-Cyan Stylizer + Offline Cache.
 //!
-//! Works 100% offline in `OfflineLocked` Air-Gap mode for major world, European & Swiss cities
-//! (London, Zürich, Bern, Basel, Genf, Berlin, München, Wien, Paris, New York, Tokio, ...),
-//! and optionally resolves arbitrary global cities via Nominatim ONLY in `OnlineExplicit`.
+//! - In `OnlineExplicit` mode: resolves ANY city/place worldwide via OSM Nominatim, fetches a
+//!   3×3 grid of real OpenStreetMap street tiles (`768×768` px), transforms them into an authentic
+//!   pure-black OLED Stark Cyan holographic street map, and caches the resulting PNG locally in
+//!   `data/map_tiles/`.
+//! - In `OfflineLocked` mode: loads any cached real OSM map PNG from disk (zero network!), or
+//!   falls back cleanly with exact coordinates and a 1-click `[OPEN IN BROWSER]` URL.
 
+use std::f64::consts::PI;
+use std::path::Path;
 use std::time::Duration;
 
+use image::{ImageBuffer, Rgba, RgbaImage};
 use jarvis_core::{MapLandmark, MapLocationPayload, NetworkMode};
 use serde::Deserialize;
 
-/// Resolves a city query offline first, falling back to OpenStreetMap Nominatim only if `OnlineExplicit`.
-pub async fn resolve_city_map(query: &str, mode: NetworkMode) -> Option<MapLocationPayload> {
-    if let Some(local) = lookup_offline_city(query) {
-        return Some(local);
+/// Resolves a city query and (if `OnlineExplicit` or cached) produces a REAL 768×768 Stark-styled
+/// OpenStreetMap street-map PNG on disk!
+pub async fn resolve_city_map(
+    query: &str,
+    zoom_override: Option<u8>,
+    mode: NetworkMode,
+    cache_dir: &Path,
+) -> Option<MapLocationPayload> {
+    let zoom = zoom_override.unwrap_or(12).clamp(3, 17);
+
+    // 1. Resolve coordinates (offline known cities first for speed, else Nominatim in ONLINE mode)
+    let mut payload = if let Some(local) = lookup_offline_city(query) {
+        local
+    } else if mode == NetworkMode::OnlineExplicit {
+        lookup_nominatim_online(query).await?
+    } else {
+        return None;
+    };
+
+    payload.zoom = zoom;
+    payload.openstreetmap_url = format!(
+        "https://www.openstreetmap.org/#map={zoom}/{:.5}/{:.5}",
+        payload.lat, payload.lon
+    );
+
+    // 2. Check cached real OSM composite tile PNG or fetch live if `OnlineExplicit`
+    let (cx, cy) = lat_lon_to_tile(payload.lat, payload.lon, zoom);
+    let tile_file = cache_dir.join(format!("osm_z{zoom}_x{cx}_y{cy}.png"));
+
+    if tile_file.exists() {
+        payload.tile_png_path = Some(tile_file.display().to_string());
+        payload.source = format!("REAL OSM TILES (CACHED z={zoom})");
+    } else if mode == NetworkMode::OnlineExplicit {
+        if fetch_and_stylize_osm_3x3(cx, cy, zoom, &tile_file)
+            .await
+            .is_ok()
+        {
+            payload.tile_png_path = Some(tile_file.display().to_string());
+            payload.source = format!("LIVE OPENSTREETMAP TILES (z={zoom})");
+        }
+    } else {
+        payload.source = "AIR-GAP ACTIVE — SWITCH TO ONLINE FOR LIVE OSM TILES".to_owned();
     }
-    if mode == NetworkMode::OnlineExplicit {
-        return lookup_nominatim_online(query).await;
+
+    Some(payload)
+}
+
+fn lat_lon_to_tile(lat: f64, lon: f64, zoom: u8) -> (i32, i32) {
+    let n = f64::from(1u32 << zoom);
+    let x = ((lon + 180.0_f64) / 360.0_f64 * n).floor() as i32;
+    let lat_rad = lat.to_radians();
+    let y = ((1.0_f64 - (lat_rad.tan() + 1.0_f64 / lat_rad.cos()).ln() / PI) / 2.0_f64 * n)
+        .floor() as i32;
+    (x, y)
+}
+
+/// Downloads a 3×3 OpenStreetMap tile grid around `(cx, cy, zoom)` and applies a Stark OLED
+/// pure-black / glowing-cyan holographic filter onto the pixels.
+async fn fetch_and_stylize_osm_3x3(
+    cx: i32,
+    cy: i32,
+    zoom: u8,
+    dest_png: &Path,
+) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("JARVIS-LocalHUD/0.2 (https://github.com/swissdev-ch/jarvis)")
+        .build()?;
+
+    let max_tile = (1i32 << zoom) - 1;
+    let mut composite: RgbaImage = ImageBuffer::from_pixel(768, 768, Rgba([0, 0, 0, 255]));
+
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let tx = (cx + dx).rem_euclid(max_tile + 1);
+            let ty = (cy + dy).clamp(0, max_tile);
+            let url = format!("https://tile.openstreetmap.org/{zoom}/{tx}/{ty}.png");
+            let resp = client.get(&url).send().await?.error_for_status()?;
+            let bytes = resp.bytes().await?;
+            let tile_img = image::load_from_memory(&bytes)?.to_rgba8();
+
+            let off_x = ((dx + 1) * 256) as u32;
+            let off_y = ((dy + 1) * 256) as u32;
+
+            for (px, py, pixel) in tile_img.enumerate_pixels() {
+                if px < 256 && py < 256 {
+                    composite.put_pixel(off_x + px, off_y + py, stark_oled_stylize(*pixel));
+                }
+            }
+        }
     }
-    None
+
+    if let Some(parent) = dest_png.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    composite.save(dest_png)?;
+    Ok(())
+}
+
+/// Converts standard bright OpenStreetMap pixels into crisp pure-black OLED Stark Cyan/Blue style!
+fn stark_oled_stylize(px: Rgba<u8>) -> Rgba<u8> {
+    let [r, g, b, _] = px.0;
+    let rf = f32::from(r) / 255.0_f32;
+    let gf = f32::from(g) / 255.0_f32;
+    let bf = f32::from(b) / 255.0_f32;
+
+    // Detect OpenStreetMap water blue (b noticeably higher than r)
+    if bf > rf + 0.10_f32 && bf > 0.65_f32 {
+        return Rgba([4, 34, 54, 255]);
+    }
+
+    // Invert luminance so light map background becomes pure OLED black and roads/labels glow Cyan!
+    let luma = 0.299_f32 * rf + 0.587_f32 * gf + 0.114_f32 * bf;
+    let inv = (1.0_f32 - luma).clamp(0.0_f32, 1.0_f32);
+    // Boost contrast cleanly so land stays near #000000 and streets pop sharply
+    let sig = if inv < 0.14_f32 {
+        0.0_f32
+    } else {
+        ((inv - 0.14_f32) / 0.86_f32).powf(0.85_f32)
+    };
+
+    // Highlight major orange/yellow highways in subtle warm Stark Amber
+    let is_highway = rf > 0.82_f32 && gf > 0.50_f32 && bf < 0.55_f32;
+    if is_highway {
+        return Rgba([
+            (sig * 245.0_f32).min(255.0_f32) as u8,
+            (sig * 170.0_f32).min(255.0_f32) as u8,
+            (sig * 40.0_f32).min(255.0_f32) as u8,
+            255,
+        ]);
+    }
+
+    Rgba([
+        (sig * 55.0_f32).min(255.0_f32) as u8,
+        (sig * 215.0_f32).min(255.0_f32) as u8,
+        (sig * 255.0_f32).min(255.0_f32) as u8,
+        255,
+    ])
 }
 
 #[must_use]
 pub fn lookup_offline_city(query: &str) -> Option<MapLocationPayload> {
-    let lower = query.trim().to_ascii_lowercase();
+    let lower = query.trim().to_lowercase();
     if lower.contains("london") {
         return Some(MapLocationPayload::default());
     }
@@ -32,17 +167,17 @@ pub fn lookup_offline_city(query: &str) -> Option<MapLocationPayload> {
             country: "Switzerland".to_owned(),
             lat: 47.3769_f64,
             lon: 8.5417_f64,
-            source: "OFFLINE VECTOR ATLAS".to_owned(),
+            zoom: 12,
+            source: "OFFLINE ATLAS".to_owned(),
+            tile_png_path: None,
+            openstreetmap_url: "https://www.openstreetmap.org/#map=12/47.3769/8.5417".to_owned(),
             landmarks: vec![
                 MapLandmark { label: "HAUPTBAHNHOF".to_owned(), dx: -0.04, dy: -0.08 },
                 MapLandmark { label: "ETH ZÜRICH".to_owned(), dx: 0.14, dy: -0.10 },
                 MapLandmark { label: "BELLEVUE / SEE".to_owned(), dx: 0.08, dy: 0.16 },
-                MapLandmark { label: "UETLIBERG".to_owned(), dx: -0.48, dy: 0.32 },
-                MapLandmark { label: "FLUGHAFEN ZRH".to_owned(), dx: 0.10, dy: -0.62 },
             ],
             waterway_path: vec![
-                [-0.65, -0.45], [-0.30, -0.25], [-0.04, -0.08], [0.05, 0.14],
-                [0.14, 0.36], [0.28, 0.62], [0.46, 0.88],
+                [-0.65, -0.45], [-0.30, -0.25], [-0.04, -0.08], [0.05, 0.14], [0.28, 0.62],
             ],
         });
     }
@@ -52,17 +187,12 @@ pub fn lookup_offline_city(query: &str) -> Option<MapLocationPayload> {
             country: "Switzerland".to_owned(),
             lat: 46.9480_f64,
             lon: 7.4474_f64,
-            source: "OFFLINE VECTOR ATLAS".to_owned(),
-            landmarks: vec![
-                MapLandmark { label: "BUNDESHAUS".to_owned(), dx: -0.06, dy: 0.06 },
-                MapLandmark { label: "ZYTGLOGGE".to_owned(), dx: 0.08, dy: -0.02 },
-                MapLandmark { label: "BÄRENPARK".to_owned(), dx: 0.34, dy: 0.04 },
-                MapLandmark { label: "GURTEN".to_owned(), dx: -0.18, dy: 0.46 },
-            ],
-            waterway_path: vec![
-                [-0.75, 0.42], [-0.35, 0.22], [0.10, 0.16], [0.34, 0.02],
-                [0.24, -0.18], [-0.10, -0.22], [-0.45, -0.52],
-            ],
+            zoom: 12,
+            source: "OFFLINE ATLAS".to_owned(),
+            tile_png_path: None,
+            openstreetmap_url: "https://www.openstreetmap.org/#map=12/46.9480/7.4474".to_owned(),
+            landmarks: vec![MapLandmark { label: "BUNDESHAUS".to_owned(), dx: -0.06, dy: 0.06 }],
+            waterway_path: Vec::new(),
         });
     }
     if lower.contains("basel") {
@@ -71,16 +201,12 @@ pub fn lookup_offline_city(query: &str) -> Option<MapLocationPayload> {
             country: "Switzerland".to_owned(),
             lat: 47.5596_f64,
             lon: 7.5886_f64,
-            source: "OFFLINE VECTOR ATLAS".to_owned(),
-            landmarks: vec![
-                MapLandmark { label: "MÜNSTER".to_owned(), dx: 0.02, dy: 0.04 },
-                MapLandmark { label: "ROCHE TOWERS".to_owned(), dx: 0.34, dy: -0.06 },
-                MapLandmark { label: "DREILÄNDERECK".to_owned(), dx: -0.20, dy: -0.56 },
-                MapLandmark { label: "SBB BAHNHOF".to_owned(), dx: -0.08, dy: 0.34 },
-            ],
-            waterway_path: vec![
-                [0.85, 0.14], [0.42, 0.08], [0.06, 0.02], [-0.14, -0.26], [-0.22, -0.82],
-            ],
+            zoom: 12,
+            source: "OFFLINE ATLAS".to_owned(),
+            tile_png_path: None,
+            openstreetmap_url: "https://www.openstreetmap.org/#map=12/47.5596/7.5886".to_owned(),
+            landmarks: vec![MapLandmark { label: "MÜNSTER".to_owned(), dx: 0.02, dy: 0.04 }],
+            waterway_path: Vec::new(),
         });
     }
     if lower.contains("berlin") {
@@ -89,18 +215,12 @@ pub fn lookup_offline_city(query: &str) -> Option<MapLocationPayload> {
             country: "Germany".to_owned(),
             lat: 52.5200_f64,
             lon: 13.4050_f64,
-            source: "OFFLINE VECTOR ATLAS".to_owned(),
-            landmarks: vec![
-                MapLandmark { label: "BRANDENBURGER TOR".to_owned(), dx: -0.18, dy: 0.04 },
-                MapLandmark { label: "FERNSEHTURM".to_owned(), dx: 0.12, dy: -0.02 },
-                MapLandmark { label: "REICHSTAG".to_owned(), dx: -0.22, dy: -0.08 },
-                MapLandmark { label: "TIERGARTEN".to_owned(), dx: -0.42, dy: 0.08 },
-                MapLandmark { label: "BER AIRPORT".to_owned(), dx: 0.45, dy: 0.62 },
-            ],
-            waterway_path: vec![
-                [-0.90, -0.10], [-0.45, -0.06], [-0.15, -0.12], [0.05, 0.00],
-                [0.35, 0.18], [0.75, 0.42],
-            ],
+            zoom: 12,
+            source: "OFFLINE ATLAS".to_owned(),
+            tile_png_path: None,
+            openstreetmap_url: "https://www.openstreetmap.org/#map=12/52.5200/13.4050".to_owned(),
+            landmarks: vec![MapLandmark { label: "BRANDENBURGER TOR".to_owned(), dx: -0.18, dy: 0.04 }],
+            waterway_path: Vec::new(),
         });
     }
     if lower.contains("paris") {
@@ -109,16 +229,12 @@ pub fn lookup_offline_city(query: &str) -> Option<MapLocationPayload> {
             country: "France".to_owned(),
             lat: 48.8566_f64,
             lon: 2.3522_f64,
-            source: "OFFLINE VECTOR ATLAS".to_owned(),
-            landmarks: vec![
-                MapLandmark { label: "EIFFEL TOWER".to_owned(), dx: -0.34, dy: 0.06 },
-                MapLandmark { label: "LOUVRE".to_owned(), dx: -0.06, dy: -0.02 },
-                MapLandmark { label: "NOTRE-DAME".to_owned(), dx: 0.08, dy: 0.08 },
-                MapLandmark { label: "ARC DE TRIOMPHE".to_owned(), dx: -0.44, dy: -0.18 },
-            ],
-            waterway_path: vec![
-                [0.85, 0.44], [0.42, 0.22], [0.08, 0.06], [-0.26, 0.02], [-0.62, 0.24], [-0.88, -0.06],
-            ],
+            zoom: 12,
+            source: "OFFLINE ATLAS".to_owned(),
+            tile_png_path: None,
+            openstreetmap_url: "https://www.openstreetmap.org/#map=12/48.8566/2.3522".to_owned(),
+            landmarks: vec![MapLandmark { label: "EIFFEL TOWER".to_owned(), dx: -0.34, dy: 0.06 }],
+            waterway_path: Vec::new(),
         });
     }
     if lower.contains("new york") || lower.contains("manhattan") {
@@ -127,16 +243,12 @@ pub fn lookup_offline_city(query: &str) -> Option<MapLocationPayload> {
             country: "United States".to_owned(),
             lat: 40.7128_f64,
             lon: -74.0060_f64,
-            source: "OFFLINE VECTOR ATLAS".to_owned(),
-            landmarks: vec![
-                MapLandmark { label: "STARK TOWER / MIDTOWN".to_owned(), dx: 0.04, dy: -0.22 },
-                MapLandmark { label: "CENTRAL PARK".to_owned(), dx: 0.08, dy: -0.46 },
-                MapLandmark { label: "LOWER MANHATTAN".to_owned(), dx: -0.06, dy: 0.28 },
-                MapLandmark { label: "BROOKLYN BRIDGE".to_owned(), dx: 0.12, dy: 0.26 },
-            ],
-            waterway_path: vec![
-                [-0.22, -0.92], [-0.20, -0.30], [-0.18, 0.35], [-0.28, 0.88],
-            ],
+            zoom: 12,
+            source: "OFFLINE ATLAS".to_owned(),
+            tile_png_path: None,
+            openstreetmap_url: "https://www.openstreetmap.org/#map=12/40.7128/-74.0060".to_owned(),
+            landmarks: vec![MapLandmark { label: "MIDTOWN".to_owned(), dx: 0.04, dy: -0.22 }],
+            waterway_path: Vec::new(),
         });
     }
     if lower.contains("tokio") || lower.contains("tokyo") {
@@ -145,25 +257,21 @@ pub fn lookup_offline_city(query: &str) -> Option<MapLocationPayload> {
             country: "Japan".to_owned(),
             lat: 35.6762_f64,
             lon: 139.6503_f64,
-            source: "OFFLINE VECTOR ATLAS".to_owned(),
-            landmarks: vec![
-                MapLandmark { label: "SHIBUYA".to_owned(), dx: -0.28, dy: 0.12 },
-                MapLandmark { label: "TOKYO TOWER".to_owned(), dx: -0.04, dy: 0.18 },
-                MapLandmark { label: "IMPERIAL PALACE".to_owned(), dx: 0.04, dy: -0.04 },
-                MapLandmark { label: "TOKYO BAY".to_owned(), dx: 0.34, dy: 0.44 },
-            ],
-            waterway_path: vec![
-                [0.25, -0.88], [0.22, -0.28], [0.18, 0.16], [0.38, 0.56], [0.80, 0.85],
-            ],
+            zoom: 12,
+            source: "OFFLINE ATLAS".to_owned(),
+            tile_png_path: None,
+            openstreetmap_url: "https://www.openstreetmap.org/#map=12/35.6762/139.6503".to_owned(),
+            landmarks: vec![MapLandmark { label: "SHIBUYA".to_owned(), dx: -0.28, dy: 0.12 }],
+            waterway_path: Vec::new(),
         });
     }
     None
 }
 
-/// Extracts a requested city name from natural German/English prompts (incl. minor STT typos).
+/// Extracts a requested city name from natural German/English prompts.
 #[must_use]
 pub fn extract_map_city_intent(prompt: &str) -> Option<String> {
-    let lower = prompt.to_ascii_lowercase();
+    let lower = prompt.to_lowercase();
     let is_map_request = lower.contains("karte")
         || lower.contains("kartefon")
         || lower.contains("map of")
@@ -173,29 +281,48 @@ pub fn extract_map_city_intent(prompt: &str) -> Option<String> {
         return None;
     }
 
-    for marker in ["/map ", "karte von ", "kartefon ", "karte für ", "map of ", "map "] {
+    for marker in [
+        "/map ",
+        "karte von ",
+        "kartefon ",
+        "karte für ",
+        "map of ",
+        "map ",
+    ] {
         if let Some(pos) = lower.find(marker) {
-            let after = &prompt[pos + marker.len()..];
+            let after = &lower[pos + marker.len()..];
             let cleaned = after
                 .trim()
                 .trim_end_matches(['.', '!', '?', ',', ';', '"'])
                 .trim();
             if !cleaned.is_empty() {
-                return Some(cleaned.to_owned());
+                return Some(title_case_city(cleaned));
             }
         }
     }
 
-    // Fallback: scan directly for known cities in the utterance
     for known in [
         "London", "Zürich", "Zurich", "Bern", "Basel", "Berlin", "Paris", "New York", "Tokyo",
         "Tokio",
     ] {
-        if lower.contains(&known.to_ascii_lowercase()) {
+        if lower.contains(&known.to_lowercase()) {
             return Some(known.to_owned());
         }
     }
     None
+}
+
+fn title_case_city(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Deserialize)]
@@ -208,7 +335,7 @@ struct NominatimHit {
 async fn lookup_nominatim_online(query: &str) -> Option<MapLocationPayload> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
-        .user_agent("JARVIS-LocalMap/0.1 (explicit-user-request)")
+        .user_agent("JARVIS-LocalHUD/0.2 (https://github.com/swissdev-ch/jarvis)")
         .build()
         .ok()?;
     let url = format!(
@@ -233,7 +360,10 @@ async fn lookup_nominatim_online(query: &str) -> Option<MapLocationPayload> {
         country,
         lat,
         lon,
+        zoom: 12,
         source: "ONLINE OSM NOMINATIM".to_owned(),
+        tile_png_path: None,
+        openstreetmap_url: format!("https://www.openstreetmap.org/#map=12/{lat:.5}/{lon:.5}"),
         landmarks: vec![MapLandmark {
             label: city.to_ascii_uppercase(),
             dx: 0.0,
@@ -264,10 +394,8 @@ mod tests {
     }
 
     #[test]
-    fn offline_atlas_resolves_london_and_zurich() {
-        let london = lookup_offline_city("London");
-        assert!(london.is_some());
-        let zurich = lookup_offline_city("Zürich");
-        assert!(zurich.is_some());
+    fn tile_math_maps_london_correctly() {
+        let (x, y) = lat_lon_to_tile(51.5074, -0.1278, 12);
+        assert_eq!((x, y), (2046, 1362));
     }
 }

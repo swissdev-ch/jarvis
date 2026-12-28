@@ -3,11 +3,11 @@
 .SYNOPSIS
     Optional local LLM setup invoked by the J.A.R.V.I.S. Windows Installer when the user
     chooses to run local offline AI models. Installs Ollama via winget (if missing) and
-    pulls `qwen3:8b` (recommended balance for 16-32 GB RAM systems).
+    pulls `qwen3:4b` (fast interactive default for laptops).
 #>
 
 param(
-    [string]$Model = "qwen3:8b"
+    [string]$Model = "qwen3:4b"
 )
 
 $ErrorActionPreference = "Stop"

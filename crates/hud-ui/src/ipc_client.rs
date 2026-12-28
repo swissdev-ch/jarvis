@@ -156,12 +156,11 @@ async fn run_client_loop(
                 maybe_req = rx_req.recv() => {
                     match maybe_req {
                         Some(req) => {
-                            if let Ok(wire) = encode_ipc_line(&req) {
-                                if write_half.write_all(wire.as_bytes()).await.is_err()
-                                    || write_half.flush().await.is_err()
-                                {
-                                    break;
-                                }
+                            if let Ok(wire) = encode_ipc_line(&req)
+                                && (write_half.write_all(wire.as_bytes()).await.is_err()
+                                    || write_half.flush().await.is_err())
+                            {
+                                break;
                             }
                         }
                         None => return,

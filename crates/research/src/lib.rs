@@ -162,7 +162,54 @@ impl Default for OnlineResearchEngine {
     }
 }
 
+/// Single live news / web search hit extracted strictly when `OnlineExplicit` is active.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub title: String,
+    pub source: String,
+    pub published: String,
+    pub link: String,
+}
+
 impl OnlineResearchEngine {
+    /// Fetches real-time news headlines via Google News RSS (zero API key, strict Air-Gap gate).
+    /// Automatically marks results untrusted so the daemon taints the turn.
+    pub async fn search_live_news(
+        &self,
+        query: &str,
+        mode: NetworkMode,
+    ) -> Result<Vec<SearchHit>, ResearchError> {
+        if mode != NetworkMode::OnlineExplicit {
+            return Err(ResearchError::OfflineLocked);
+        }
+        let trimmed = query.trim();
+        let rss_url = if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("top")
+            || trimmed.eq_ignore_ascii_case("news")
+        {
+            "https://news.google.com/rss?hl=de&gl=CH&ceid=CH:de".to_owned()
+        } else {
+            let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+            format!("https://news.google.com/rss/search?q={encoded}&hl=de&gl=CH&ceid=CH:de")
+        };
+
+        let client = reqwest::Client::builder()
+            .timeout(self.request_timeout)
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .user_agent("JARVIS-LocalResearch/0.2 (explicit-user-request)")
+            .build()?;
+
+        let xml = client
+            .get(&rss_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+
+        Ok(parse_rss_items(&xml, 8))
+    }
+
     #[must_use]
     pub fn new(cache_ttl: Duration, request_timeout: Duration) -> Self {
         Self {
@@ -278,9 +325,85 @@ pub fn extract_clean_text(html: &str) -> (String, String) {
     (title, body.trim().to_owned())
 }
 
+/// Parses `<item>` headlines cleanly out of an RSS 2.0 XML feed without unsafe code.
+#[must_use]
+pub fn parse_rss_items(xml: &str, max_items: usize) -> Vec<SearchHit> {
+    static ITEM_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static TITLE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static LINK_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static DATE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static SRC_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
+    let item_re = ITEM_RE.get_or_init(|| Regex::new(r"(?is)<item>(.*?)</item>").ok());
+    let title_re = TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title>(.*?)</title>").ok());
+    let link_re = LINK_RE.get_or_init(|| Regex::new(r"(?is)<link>(.*?)</link>").ok());
+    let date_re = DATE_RE.get_or_init(|| Regex::new(r"(?is)<pubDate>(.*?)</pubDate>").ok());
+    let src_re = SRC_RE.get_or_init(|| Regex::new(r"(?is)<source[^>]*>(.*?)</source>").ok());
+
+    let Some(item_rx) = item_re.as_ref() else {
+        return Vec::new();
+    };
+
+    let clean = |s: &str| {
+        SecretRedactor::redact(
+            &s.replace("<![CDATA[", "")
+                .replace("]]>", "")
+                .replace("&amp;", "&")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'"),
+        )
+        .trim()
+        .to_owned()
+    };
+
+    let mut out = Vec::new();
+    for cap in item_rx.captures_iter(xml).take(max_items) {
+        let block = cap.get(1).map_or("", |m| m.as_str());
+        let title = title_re
+            .as_ref()
+            .and_then(|r| r.captures(block))
+            .and_then(|c| c.get(1))
+            .map_or_else(String::new, |m| clean(m.as_str()));
+        if title.is_empty() {
+            continue;
+        }
+        let link = link_re
+            .as_ref()
+            .and_then(|r| r.captures(block))
+            .and_then(|c| c.get(1))
+            .map_or_else(String::new, |m| clean(m.as_str()));
+        let published = date_re
+            .as_ref()
+            .and_then(|r| r.captures(block))
+            .and_then(|c| c.get(1))
+            .map_or_else(String::new, |m| clean(m.as_str()));
+        let source = src_re
+            .as_ref()
+            .and_then(|r| r.captures(block))
+            .and_then(|c| c.get(1))
+            .map_or_else(|| "News".to_owned(), |m| clean(m.as_str()));
+        out.push(SearchHit {
+            title,
+            source,
+            published,
+            link,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rss_parser_extracts_news_items_cleanly() {
+        let xml = "<rss><channel><item><title><![CDATA[Swiss AI Breakthrough]]></title><link>https://example.ch/news</link><pubDate>Mon, 28 Dec 2026</pubDate><source>SRF</source></item></channel></rss>";
+        let hits = parse_rss_items(xml, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Swiss AI Breakthrough");
+        assert_eq!(hits[0].source, "SRF");
+    }
 
     #[test]
     fn research_is_hard_blocked_offline() {

@@ -10,9 +10,9 @@ use std::time::Instant;
 use eframe::egui;
 use egui::{Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2, ViewportBuilder, ViewportId};
 use jarvis_core::{
-    ApprovalRequest, ByokConfigView, ByokProviderPreset, HoloWindowKind, IpcRequest,
-    MapLocationPayload, MemoryItemView, NetworkMode, ResearchResultView, SensitivityLabel,
-    TelemetrySnapshot,
+    ApprovalRequest, ByokConfigView, ByokProviderPreset, DynamicVisualScene, HoloWindowKind,
+    IpcRequest, LanGpuConfigView, MapLocationPayload, MemoryItemView, NetworkMode,
+    ResearchResultView, SensitivityLabel, TelemetrySnapshot,
 };
 
 use crate::reticle::{
@@ -46,7 +46,12 @@ pub struct HoloWindowManager {
     pub byok_max_tokens: String,
     pub byok_daily_cap: String,
     pub map_query_input: String,
-    pub map_zoom: f32,
+    pub cached_map_path: Option<String>,
+    pub cached_map_texture: Option<egui::TextureHandle>,
+    pub lan_enabled: bool,
+    pub lan_url_input: String,
+    pub lan_model_input: String,
+    pub fast_no_think: bool,
 }
 
 impl HoloWindowManager {
@@ -69,8 +74,20 @@ impl HoloWindowManager {
             byok_max_tokens: "1024".to_owned(),
             byok_daily_cap: "2.00".to_owned(),
             map_query_input: "London".to_owned(),
-            map_zoom: 1.0_f32,
+            cached_map_path: None,
+            cached_map_texture: None,
+            lan_enabled: false,
+            lan_url_input: "http://192.168.1.100:11434".to_owned(),
+            lan_model_input: "qwen3:8b".to_owned(),
+            fast_no_think: true,
         }
+    }
+
+    pub fn sync_lan_gpu_form(&mut self, cfg: &LanGpuConfigView) {
+        self.lan_enabled = cfg.enabled;
+        self.lan_url_input.clone_from(&cfg.endpoint_url);
+        self.lan_model_input.clone_from(&cfg.preferred_model);
+        self.fast_no_think = cfg.fast_mode_no_think;
     }
 
     pub fn sync_byok_form(&mut self, cfg: &ByokConfigView) {
@@ -115,6 +132,7 @@ impl HoloWindowManager {
     pub fn has_active_animations(&self) -> bool {
         if self.open.contains_key(&HoloWindowKind::Schematic)
             || self.open.contains_key(&HoloWindowKind::MapView)
+            || self.open.contains_key(&HoloWindowKind::DynamicVisual)
         {
             return true;
         }
@@ -138,8 +156,10 @@ pub struct HoloRenderContext<'a> {
     pub audit_lines: &'a VecDeque<String>,
     pub pending_approvals: &'a [ApprovalRequest],
     pub byok_config: &'a ByokConfigView,
+    pub lan_gpu_config: &'a LanGpuConfigView,
     pub research_results: &'a [ResearchResultView],
     pub active_map: &'a MapLocationPayload,
+    pub dynamic_visual: &'a DynamicVisualScene,
     pub window_icon: Option<std::sync::Arc<egui::IconData>>,
     pub started_at: Instant,
 }
@@ -161,12 +181,13 @@ pub fn render_open_holo_windows(
     for (kind, win_state) in kinds {
         let vp_id = ViewportId::from_hash_of(("jarvis_holo_viewport", kind));
         let default_size = match kind {
-            HoloWindowKind::Telemetry => [520.0_f32, 500.0_f32],
+            HoloWindowKind::Telemetry => [560.0_f32, 620.0_f32],
             HoloWindowKind::MemoryVault => [660.0_f32, 520.0_f32],
             HoloWindowKind::SecurityAudit => [620.0_f32, 480.0_f32],
             HoloWindowKind::Schematic => [560.0_f32, 520.0_f32],
             HoloWindowKind::ResearchByok => [700.0_f32, 580.0_f32],
-            HoloWindowKind::MapView => [720.0_f32, 560.0_f32],
+            HoloWindowKind::MapView => [780.0_f32, 660.0_f32],
+            HoloWindowKind::DynamicVisual => [720.0_f32, 540.0_f32],
         };
 
         let mut builder = ViewportBuilder::default()
@@ -268,7 +289,7 @@ pub fn render_open_holo_windows(
 
                     match kind {
                         HoloWindowKind::Telemetry => {
-                            render_telemetry_body(&mut child, data, &mut outbound);
+                            render_telemetry_body(&mut child, manager, data, &mut outbound);
                         }
                         HoloWindowKind::MemoryVault => {
                             render_memory_body(&mut child, manager, data, &mut outbound);
@@ -284,7 +305,11 @@ pub fn render_open_holo_windows(
                             render_research_byok_body(&mut child, manager, data, &mut outbound);
                         }
                         HoloWindowKind::MapView => {
-                            render_map_body(&mut child, manager, data, &mut outbound);
+                            render_map_body(vp_ctx, &mut child, manager, data, &mut outbound);
+                            vp_ctx.request_repaint();
+                        }
+                        HoloWindowKind::DynamicVisual => {
+                            render_dynamic_visual_body(&mut child, data, &mut outbound);
                             vp_ctx.request_repaint();
                         }
                     }
@@ -305,6 +330,7 @@ pub fn render_open_holo_windows(
 
 fn render_telemetry_body(
     ui: &mut egui::Ui,
+    manager: &mut HoloWindowManager,
     data: &HoloRenderContext<'_>,
     outbound: &mut Vec<IpcRequest>,
 ) {
@@ -391,7 +417,7 @@ fn render_telemetry_body(
     );
 
     if !data.available_models.is_empty() {
-        ui.add_space(8.0_f32);
+        ui.add_space(6.0_f32);
         ui.horizontal_wrapped(|ui| {
             for m in data.available_models {
                 let is_active = m == data.active_model;
@@ -410,6 +436,93 @@ fn render_telemetry_body(
             }
         });
     }
+
+    ui.add_space(8.0_f32);
+    ui.separator();
+
+    // ===== HOME-LAN GAMING-PC GPU OFFLOAD + FAST NO-THINK SPEED MODE =====
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("HOME-LAN GAMING-PC GPU OFFLOAD")
+                .monospace()
+                .strong()
+                .size(10.5_f32)
+                .color(CYAN_BRIGHT),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let col = if data.lan_gpu_config.lan_reachable {
+                CYAN_BRIGHT
+            } else {
+                SLATE_MUTED
+            };
+            ui.label(
+                egui::RichText::new(&data.lan_gpu_config.active_backend)
+                    .monospace()
+                    .size(9.5_f32)
+                    .color(col),
+            );
+        });
+    });
+    ui.add_space(4.0_f32);
+
+    ui.horizontal(|ui| {
+        ui.checkbox(
+            &mut manager.lan_enabled,
+            egui::RichText::new("Auto-offload on Home LAN (RFC1918 only)")
+                .monospace()
+                .size(10.0_f32)
+                .color(TEXT_HUD),
+        );
+        ui.checkbox(
+            &mut manager.fast_no_think,
+            egui::RichText::new("FAST MODE (no-think 4x)")
+                .monospace()
+                .size(10.0_f32)
+                .color(AMBER_STARK),
+        );
+    });
+    ui.add_space(4.0_f32);
+
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("LAN URL ").monospace().size(10.0_f32).color(SLATE_MUTED));
+        ui.add_sized(
+            [225.0_f32, 19.0_f32],
+            egui::TextEdit::singleline(&mut manager.lan_url_input)
+                .font(FontId::monospace(10.0_f32)),
+        );
+        ui.label(egui::RichText::new("GPU MDL").monospace().size(10.0_f32).color(SLATE_MUTED));
+        ui.add_sized(
+            [110.0_f32, 19.0_f32],
+            egui::TextEdit::singleline(&mut manager.lan_model_input)
+                .font(FontId::monospace(10.0_f32)),
+        );
+    });
+    ui.add_space(5.0_f32);
+    ui.horizontal(|ui| {
+        if ui
+            .small_button(
+                egui::RichText::new("SAVE & PROBE LAN GPU")
+                    .monospace()
+                    .size(10.0_f32)
+                    .color(CYAN_BRIGHT),
+            )
+            .clicked()
+            && data.ipc_connected
+        {
+            outbound.push(IpcRequest::SaveLanGpuConfig {
+                enabled: manager.lan_enabled,
+                endpoint_url: manager.lan_url_input.clone(),
+                preferred_model: manager.lan_model_input.clone(),
+                fast_mode_no_think: manager.fast_no_think,
+            });
+        }
+        ui.label(
+            egui::RichText::new("Gaming PC: setx OLLAMA_HOST 0.0.0.0")
+                .monospace()
+                .size(9.0_f32)
+                .color(SLATE_MUTED),
+        );
+    });
 }
 
 fn render_memory_body(
@@ -1170,14 +1283,37 @@ fn render_research_byok_body(
     });
 }
 
-/// Animated OLED Tactical Map Projection (`HoloWindowKind::MapView`).
+/// Real OpenStreetMap Dark-Cyan Tile Map Projection (`HoloWindowKind::MapView`).
+/// Renders actual OpenStreetMap 768×768 street tiles styled into OLED Stark Cyan when ONLINE
+/// or cached, with real zoom levels (`z=3..17`), tactical target reticle, and 1-click browser launch.
 fn render_map_body(
+    vp_ctx: &egui::Context,
     ui: &mut egui::Ui,
     manager: &mut HoloWindowManager,
     data: &HoloRenderContext<'_>,
     outbound: &mut Vec<IpcRequest>,
 ) {
     let map = data.active_map;
+
+    // Load or refresh cached GPU texture whenever a new real OSM tile PNG arrives
+    if manager.cached_map_path != map.tile_png_path {
+        manager.cached_map_path.clone_from(&map.tile_png_path);
+        manager.cached_map_texture = None;
+        if let Some(ref path) = map.tile_png_path
+            && let Ok(img) = image::open(path)
+        {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let tex = vp_ctx.load_texture(
+                format!("osm_map_{path}"),
+                color_image,
+                egui::TextureOptions::LINEAR,
+            );
+            manager.cached_map_texture = Some(tex);
+        }
+    }
+
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("LOCATION >")
@@ -1186,10 +1322,10 @@ fn render_map_body(
                 .color(CYAN_BRIGHT),
         );
         let resp = ui.add_sized(
-            [200.0_f32, 20.0_f32],
+            [185.0_f32, 20.0_f32],
             egui::TextEdit::singleline(&mut manager.map_query_input)
                 .font(FontId::monospace(10.5_f32))
-                .hint_text("London, Zürich, Berlin, Paris..."),
+                .hint_text("London, Zürich, Tokyo..."),
         );
         let submit_map = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             || ui
@@ -1203,30 +1339,50 @@ fn render_map_body(
         if submit_map && data.ipc_connected && !manager.map_query_input.trim().is_empty() {
             outbound.push(IpcRequest::OpenMapCity {
                 query: manager.map_query_input.trim().to_owned(),
+                zoom: Some(map.zoom),
             });
         }
         ui.separator();
         if ui
             .small_button(egui::RichText::new(" + ").monospace().color(CYAN_CORE))
             .clicked()
+            && data.ipc_connected
         {
-            manager.map_zoom = (manager.map_zoom * 1.2_f32).min(2.4_f32);
+            outbound.push(IpcRequest::OpenMapCity {
+                query: map.city.clone(),
+                zoom: Some(map.zoom.saturating_add(1).min(17)),
+            });
         }
         if ui
             .small_button(egui::RichText::new(" - ").monospace().color(CYAN_CORE))
             .clicked()
+            && data.ipc_connected
         {
-            manager.map_zoom = (manager.map_zoom / 1.2_f32).max(0.6_f32);
+            outbound.push(IpcRequest::OpenMapCity {
+                query: map.city.clone(),
+                zoom: Some(map.zoom.saturating_sub(1).max(4)),
+            });
+        }
+        if ui
+            .small_button(
+                egui::RichText::new("OPEN BROWSER")
+                    .monospace()
+                    .size(9.5_f32)
+                    .color(AMBER_STARK),
+            )
+            .clicked()
+            && data.ipc_connected
+        {
+            outbound.push(IpcRequest::OpenUrlInBrowser {
+                url: map.openstreetmap_url.clone(),
+            });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                egui::RichText::new(format!(
-                    "{:.4}°N  {:.4}°E  ·  {}",
-                    map.lat, map.lon, map.source
-                ))
-                .monospace()
-                .size(9.5_f32)
-                .color(AMBER_STARK),
+                egui::RichText::new(format!("z={} · {:.4}°N {:.4}°E", map.zoom, map.lat, map.lon))
+                    .monospace()
+                    .size(9.5_f32)
+                    .color(SLATE_MUTED),
             );
         });
     });
@@ -1236,110 +1392,184 @@ fn render_map_body(
     let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let center = rect.center();
-    let zoom = manager.map_zoom;
-    let scale = rect.width().min(rect.height()) * 0.44_f32 * zoom;
     let t = data.started_at.elapsed().as_secs_f32();
 
-    // 1. Tactical lat/lon coordinate grid on pure OLED black
-    let grid_col = Color32::from_rgba_unmultiplied(0x14, 0xB8, 0xE6, 20);
-    let step = (44.0_f32 * zoom).clamp(24.0_f32, 80.0_f32);
-    let mut x = center.x;
-    while x < rect.max.x {
-        painter.line_segment([Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)], Stroke::new(1.0_f32, grid_col));
-        x += step;
-    }
-    let mut x = center.x - step;
-    while x > rect.min.x {
-        painter.line_segment([Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)], Stroke::new(1.0_f32, grid_col));
-        x -= step;
-    }
-    let mut y = center.y;
-    while y < rect.max.y {
-        painter.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)], Stroke::new(1.0_f32, grid_col));
-        y += step;
-    }
-    let mut y = center.y - step;
-    while y > rect.min.y {
-        painter.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)], Stroke::new(1.0_f32, grid_col));
-        y -= step;
-    }
+    if let Some(ref tex) = manager.cached_map_texture {
+        // Render REAL Stark-styled OpenStreetMap 768x768 tile mosaic preserving aspect ratio!
+        let side = rect.width().min(rect.height());
+        let img_rect = Rect::from_center_size(center, Vec2::splat(side));
+        painter.image(
+            tex.id(),
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32)),
+            Color32::WHITE,
+        );
+        painter.rect_stroke(
+            img_rect,
+            0.0_f32,
+            Stroke::new(1.0_f32, HAIRLINE_CYAN_DIM),
+            egui::StrokeKind::Inside,
+        );
 
-    // 2. Concentric tactical distance rings (1 km / 5 km / 10 km)
-    let ring_col = Color32::from_rgba_unmultiplied(0x47, 0xEC, 0xFF, 38);
-    for (mult, lbl) in [(0.32_f32, "1 KM"), (0.64_f32, "5 KM"), (0.96_f32, "10 KM")] {
-        let r = scale * mult;
-        painter.circle_stroke(center, r, Stroke::new(1.0_f32, ring_col));
+        // Subtle live target lock crosshair over city center
+        let pulse = 9.0_f32 + (t * 3.5_f32).sin().abs() * 4.0_f32;
+        painter.circle_stroke(center, pulse, Stroke::new(1.5_f32, AMBER_STARK));
+        painter.circle_filled(center, 2.5_f32, AMBER_STARK);
+        painter.line_segment(
+            [Pos2::new(center.x - 18.0_f32, center.y), Pos2::new(center.x - 6.0_f32, center.y)],
+            Stroke::new(1.0_f32, AMBER_STARK),
+        );
+        painter.line_segment(
+            [Pos2::new(center.x + 6.0_f32, center.y), Pos2::new(center.x + 18.0_f32, center.y)],
+            Stroke::new(1.0_f32, AMBER_STARK),
+        );
+    } else {
+        // Offline Air-Gap fallback: clear notice + coordinate grid + 1-click browser hint
+        let grid_col = Color32::from_rgba_unmultiplied(0x14, 0xB8, 0xE6, 22);
+        for mult in [0.22_f32, 0.42_f32] {
+            painter.circle_stroke(
+                center,
+                rect.width().min(rect.height()) * mult,
+                Stroke::new(1.0_f32, grid_col),
+            );
+        }
         painter.text(
-            Pos2::new(center.x + r + 4.0_f32, center.y - 6.0_f32),
-            egui::Align2::LEFT_CENTER,
-            lbl,
-            FontId::monospace(8.5_f32),
-            SLATE_MUTED,
+            Pos2::new(center.x, center.y - 18.0_f32),
+            egui::Align2::CENTER_CENTER,
+            format!("{} // {:.4}°N, {:.4}°E", map.city.to_ascii_uppercase(), map.lat, map.lon),
+            FontId::monospace(14.0_f32),
+            CYAN_ICE,
+        );
+        painter.text(
+            Pos2::new(center.x, center.y + 8.0_f32),
+            egui::Align2::CENTER_CENTER,
+            "AIR-GAP LOCKED — Switch top-right to ONLINE and press PROJECT for real OpenStreetMap street tiles",
+            FontId::monospace(10.5_f32),
+            AMBER_STARK,
         );
     }
 
-    // 3. Rotating holographic radar sweep beam
-    let sweep_a = (t * 0.75_f32) % TAU;
-    let sweep_r = scale * 0.96_f32;
-    let sweep_end = Pos2::new(
-        center.x + sweep_a.cos() * sweep_r,
-        center.y + sweep_a.sin() * sweep_r,
-    );
-    painter.line_segment(
-        [center, sweep_end],
-        Stroke::new(
-            1.6_f32,
-            Color32::from_rgba_unmultiplied(0x47, 0xEC, 0xFF, 115),
-        ),
-    );
-
-    // 4. Stylized waterway / river vector contour (e.g. River Thames / Limmat / Seine)
-    if map.waterway_path.len() >= 2 {
-        let pts: Vec<Pos2> = map
-            .waterway_path
-            .iter()
-            .map(|p| Pos2::new(center.x + p[0] * scale, center.y + p[1] * scale))
-            .collect();
-        painter.add(Shape::line(
-            pts.clone(),
-            Stroke::new(
-                8.0_f32,
-                Color32::from_rgba_unmultiplied(0x14, 0xB8, 0xE6, 48),
-            ),
-        ));
-        painter.add(Shape::line(pts, Stroke::new(2.2_f32, CYAN_BRIGHT)));
-    }
-
-    // 5. Landmark callout markers
-    for lm in &map.landmarks {
-        let pos = Pos2::new(center.x + lm.dx * scale, center.y + lm.dy * scale);
-        painter.circle_stroke(pos, 5.5_f32, Stroke::new(1.2_f32, CYAN_BRIGHT));
-        painter.circle_filled(pos, 2.2_f32, CYAN_ICE);
-        let tag_pos = Pos2::new(pos.x + 12.0_f32, pos.y - 10.0_f32);
-        painter.line_segment([pos, tag_pos], Stroke::new(1.0_f32, HAIRLINE_CYAN_DIM));
-        painter.text(
-            Pos2::new(tag_pos.x + 3.0_f32, tag_pos.y),
-            egui::Align2::LEFT_CENTER,
-            &lm.label,
-            FontId::monospace(9.5_f32),
-            TEXT_HUD,
-        );
-    }
-
-    // 6. Pulsing Stark Amber city-center target lock
-    let pulse = 8.0_f32 + (t * 4.0_f32).sin().abs() * 5.0_f32;
-    painter.circle_stroke(center, pulse, Stroke::new(1.5_f32, AMBER_STARK));
-    painter.circle_filled(center, 3.0_f32, AMBER_STARK);
     painter.text(
-        Pos2::new(rect.min.x + 10.0_f32, rect.max.y - 12.0_f32),
+        Pos2::new(rect.min.x + 10.0_f32, rect.max.y - 10.0_f32),
         egui::Align2::LEFT_BOTTOM,
         format!(
-            "TARGET LOCK: {}, {}  |  ZOOM {:.1}X",
+            "{}, {}  ·  {}  ·  © OpenStreetMap",
             map.city.to_ascii_uppercase(),
             map.country.to_ascii_uppercase(),
-            zoom
+            map.source
         ),
-        FontId::monospace(10.0_f32),
-        CYAN_BRIGHT,
+        FontId::monospace(9.5_f32),
+        CYAN_CORE,
     );
+}
+
+/// Animated Generative Visual Canvas (`HoloWindowKind::DynamicVisual`) populated dynamically by J.A.R.V.I.S.
+fn render_dynamic_visual_body(
+    ui: &mut egui::Ui,
+    data: &HoloRenderContext<'_>,
+    outbound: &mut Vec<IpcRequest>,
+) {
+    let scene = data.dynamic_visual;
+    let t = data.started_at.elapsed().as_secs_f32();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(&scene.title)
+                .monospace()
+                .strong()
+                .size(13.0_f32)
+                .color(CYAN_ICE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(ref url) = scene.browser_url
+                && ui
+                    .small_button(
+                        egui::RichText::new("OPEN SOURCE IN BROWSER")
+                            .monospace()
+                            .size(9.5_f32)
+                            .color(AMBER_STARK),
+                    )
+                    .clicked()
+                && data.ipc_connected
+            {
+                outbound.push(IpcRequest::OpenUrlInBrowser { url: url.clone() });
+            }
+        });
+    });
+    ui.label(
+        egui::RichText::new(&scene.summary)
+            .monospace()
+            .size(10.5_f32)
+            .color(TEXT_HUD),
+    );
+    ui.add_space(8.0_f32);
+
+    // Split top row: animated orbital visualizer (left) + animated segmented bars (right)
+    ui.columns(2, |cols| {
+        // Left: animated concentric Stark orbital telemetry graph
+        let (rect, _) = cols[0].allocate_exact_size(Vec2::new(260.0_f32, 210.0_f32), egui::Sense::hover());
+        let painter = cols[0].painter_at(rect);
+        let center = rect.center();
+        let max_r = rect.width().min(rect.height()) * 0.44_f32;
+        painter.circle_filled(center, 4.0_f32, CYAN_ICE);
+
+        for (idx, orb) in scene.orbits.iter().enumerate() {
+            let r = max_r * orb.radius_norm.clamp(0.22_f32, 0.95_f32);
+            let col = if orb.amber { AMBER_STARK } else { CYAN_BRIGHT };
+            painter.circle_stroke(
+                center,
+                r,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x14, 0xB8, 0xE6, 55)),
+            );
+            let angle = t * orb.speed + (idx as f32 * 1.4_f32);
+            let pos = Pos2::new(center.x + angle.cos() * r, center.y + angle.sin() * r);
+            painter.circle_filled(
+                pos,
+                7.0_f32,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 50),
+            );
+            painter.circle_filled(pos, 3.2_f32, col);
+            painter.text(
+                Pos2::new(pos.x + 8.0_f32, pos.y - 6.0_f32),
+                egui::Align2::LEFT_CENTER,
+                &orb.label,
+                FontId::monospace(9.0_f32),
+                col,
+            );
+        }
+
+        // Right: animated horizontal bars
+        cols[1].add_space(8.0_f32);
+        let ease = ((t * 1.5_f32).sin() * 0.02_f32 + 0.98_f32).clamp(0.9_f32, 1.0_f32);
+        for bar in &scene.bars {
+            let frac = if bar.max_value > 0.0_f32 {
+                (bar.value / bar.max_value) * ease
+            } else {
+                0.0_f32
+            };
+            draw_segmented_meter(
+                &mut cols[1],
+                &bar.label,
+                &format!("{:.1} {}", bar.value, bar.unit),
+                frac,
+                CYAN_BRIGHT,
+            );
+            cols[1].add_space(8.0_f32);
+        }
+    });
+
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt("dynamic_visual_bullets")
+        .show(ui, |ui| {
+            for b in &scene.bullets {
+                ui.label(
+                    egui::RichText::new(format!("▸ {b}"))
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(TEXT_HUD),
+                );
+                ui.add_space(4.0_f32);
+            }
+        });
 }

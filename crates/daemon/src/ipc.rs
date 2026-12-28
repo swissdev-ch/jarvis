@@ -135,6 +135,7 @@ async fn handle_client(
     let mut rx = engine.subscribe();
     engine.broadcast_memories("").await;
     engine.broadcast_byok_config().await;
+    engine.broadcast_lan_gpu_status().await;
 
     loop {
         tokio::select! {

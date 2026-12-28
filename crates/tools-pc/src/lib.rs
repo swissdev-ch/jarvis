@@ -2,7 +2,14 @@
 //! - Strict binary & subcommand allowlist (permanently forbids all interactive shells)
 //! - Clean subprocess runner (`env_clear` + minimal safe OS vars + timeout + `kill_on_drop`)
 //! - Safe filesystem read (bounded + automatic taint source) & unified diff preview + atomic write
+//! - Zero-Trust desktop automation (`desktop_control`: browser, allowlisted apps, mouse/keyboard, screen vision)
 //! - Read-only local hardware telemetry collector
+
+pub mod desktop_control;
+
+pub use desktop_control::{
+    DesktopAction, execute_approved_desktop_action, resolve_allowlisted_app, validate_browser_url,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

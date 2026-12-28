@@ -1,5 +1,6 @@
 //! Local privileged J.A.R.V.I.S. daemon (`jarvis-daemon`).
 
+mod actions;
 mod engine;
 mod ipc;
 mod map_atlas;
