@@ -450,7 +450,7 @@ struct OpenAiChatRequest<'a> {
 #[derive(Serialize)]
 struct OpenAiWireMessage {
     role: String,
-    content: String,
+    content: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -561,9 +561,28 @@ impl InferenceProvider for ByokCloudProvider {
             model: &request.model,
             messages: sanitized
                 .into_iter()
-                .map(|m| OpenAiWireMessage {
-                    role: m.role,
-                    content: m.content,
+                .map(|m| {
+                    let content = if m.images.is_empty() {
+                        serde_json::Value::String(m.content)
+                    } else {
+                        let mut parts = vec![serde_json::json!({
+                            "type": "text",
+                            "text": m.content,
+                        })];
+                        for b64 in m.images {
+                            parts.push(serde_json::json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:image/png;base64,{b64}")
+                                }
+                            }));
+                        }
+                        serde_json::Value::Array(parts)
+                    };
+                    OpenAiWireMessage {
+                        role: m.role,
+                        content,
+                    }
                 })
                 .collect(),
             max_tokens: request.max_tokens,

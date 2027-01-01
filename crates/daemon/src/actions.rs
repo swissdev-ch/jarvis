@@ -127,6 +127,29 @@ pub enum LlmDirective {
     ShowVisual(DynamicVisualScene),
     LiveCanvas(String),
     DesktopAction(DesktopAction),
+    AgentDone(String),
+}
+
+/// How an operator prompt should enter the supervised Laptop-Control Agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEntryMode {
+    /// Direct explicit `/ps <cmd>` PowerShell command (still requires HUD Approval!).
+    DirectPowerShell(String),
+    /// Multi-step autonomous supervised goal (PowerShell + Screen Vision + Mouse/Keyboard).
+    MultiStepGoal(String),
+}
+
+fn parse_xy_pair(raw: &str) -> Option<(i32, i32)> {
+    let nums: Vec<i32> = raw
+        .split(|c: char| !c.is_ascii_digit() && c != '-')
+        .filter(|s| !s.is_empty() && *s != "-")
+        .filter_map(|s| s.parse::<i32>().ok())
+        .collect();
+    if nums.len() >= 2 {
+        Some((nums[0], nums[1]))
+    } else {
+        None
+    }
 }
 
 /// Extracts `[[TAG:...]]` directives from an LLM reply and returns `(clean_text, directives)`.
@@ -165,6 +188,57 @@ pub fn extract_llm_directives(reply: &str) -> (String, Vec<LlmDirective>) {
             if let Ok(scene) = serde_json::from_str::<DynamicVisualScene>(json.trim()) {
                 directives.push(LlmDirective::ShowVisual(scene));
             }
+        } else if let Some(ps_cmd) = inner.strip_prefix("AGENT_PS:") {
+            let cmd = ps_cmd.trim();
+            if !cmd.is_empty() {
+                directives.push(LlmDirective::DesktopAction(DesktopAction::RunPowerShell {
+                    command: cmd.to_owned(),
+                }));
+            }
+        } else if inner.trim() == "AGENT_SCREEN" || inner.starts_with("AGENT_SCREEN:") {
+            directives.push(LlmDirective::DesktopAction(DesktopAction::CaptureScreen));
+        } else if let Some(click_arg) = inner.strip_prefix("AGENT_CLICK:") {
+            let trimmed = click_arg.trim();
+            if let Ok(act) = serde_json::from_str::<DesktopAction>(trimmed) {
+                directives.push(LlmDirective::DesktopAction(act));
+            } else if let Some((x, y)) = parse_xy_pair(trimmed) {
+                let lower = trimmed.to_ascii_lowercase();
+                directives.push(LlmDirective::DesktopAction(DesktopAction::MouseClick {
+                    x: Some(x),
+                    y: Some(y),
+                    right_button: lower.contains("right"),
+                    double_click: lower.contains("double"),
+                }));
+            }
+        } else if let Some(move_arg) = inner.strip_prefix("AGENT_MOVE:") {
+            if let Some((x, y)) = parse_xy_pair(move_arg) {
+                directives.push(LlmDirective::DesktopAction(DesktopAction::MouseMove { x, y }));
+            }
+        } else if let Some(scroll_arg) = inner.strip_prefix("AGENT_SCROLL:") {
+            let num: Option<i32> = scroll_arg
+                .split(|c: char| !c.is_ascii_digit() && c != '-')
+                .find_map(|s| s.parse::<i32>().ok());
+            if let Some(delta) = num {
+                directives.push(LlmDirective::DesktopAction(DesktopAction::MouseScroll {
+                    delta: delta.clamp(-30, 30),
+                }));
+            }
+        } else if let Some(type_arg) = inner.strip_prefix("AGENT_TYPE:") {
+            let t = type_arg.trim();
+            if !t.is_empty() {
+                directives.push(LlmDirective::DesktopAction(DesktopAction::TypeText {
+                    text: t.to_owned(),
+                }));
+            }
+        } else if let Some(key_arg) = inner.strip_prefix("AGENT_KEY:") {
+            let k = key_arg.trim();
+            if !k.is_empty() {
+                directives.push(LlmDirective::DesktopAction(DesktopAction::KeyCombo {
+                    combo: k.to_owned(),
+                }));
+            }
+        } else if let Some(done_msg) = inner.strip_prefix("AGENT_DONE:") {
+            directives.push(LlmDirective::AgentDone(done_msg.trim().to_owned()));
         } else if let Some(json) = inner.strip_prefix("PC_ACTION:")
             && let Ok(act) = serde_json::from_str::<DesktopAction>(json.trim())
         {
@@ -173,6 +247,61 @@ pub fn extract_llm_directives(reply: &str) -> (String, Vec<LlmDirective>) {
     }
     cleaned.push_str(rest);
     (cleaned.trim().to_owned(), directives)
+}
+
+/// Detects prompts that should enter the supervised multi-step Laptop Control Agent
+/// (PowerShell + Screen Vision + Mouse/Keyboard loop with per-step HUD Authorization).
+#[must_use]
+pub fn detect_agent_task_intent(prompt: &str) -> Option<AgentEntryMode> {
+    let trimmed = prompt.trim();
+    if let Some(rest) = trimmed.strip_prefix("/ps ") {
+        let cmd = rest.trim();
+        if !cmd.is_empty() {
+            return Some(AgentEntryMode::DirectPowerShell(cmd.to_owned()));
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("/agent ") {
+        let goal = rest.trim();
+        if !goal.is_empty() {
+            return Some(AgentEntryMode::MultiStepGoal(goal.to_owned()));
+        }
+    }
+
+    let lower = trimmed.to_lowercase();
+    let triggers = [
+        "per powershell",
+        "mit powershell",
+        "in powershell",
+        "powershell",
+        "übernimm die kontrolle",
+        "uebernimm die kontrolle",
+        "kontrolle über meinen laptop",
+        "kontrolle über den laptop",
+        "steuere meinen laptop",
+        "steuere den laptop",
+        "steuere meinen pc",
+        "steuere den pc",
+        "ob ein neues windows update",
+        "ob windows updates verfügbar",
+        "prüfe auf windows updates",
+        "pruefe auf windows updates",
+        "schau ob ein update",
+        "welche programme laufen",
+        "welche prozesse laufen",
+        "fressen am meisten ram",
+        "wie viel speicherplatz",
+        "wieviel speicherplatz",
+        "dateien in meinem",
+        "dateien im ordner",
+        "ordner aufräumen",
+        "klicke auf dem bildschirm",
+        "take control of my laptop",
+        "run powershell",
+    ];
+    if triggers.iter().any(|t| lower.contains(t)) {
+        return Some(AgentEntryMode::MultiStepGoal(trimmed.to_owned()));
+    }
+    None
 }
 
 /// Detects whether a user prompt is asking for live internet news or current events.
@@ -613,10 +742,18 @@ mod tests {
 
     #[test]
     fn extracts_llm_directives_cleanly() {
-        let raw = "Ich öffne London.\n[[OPEN_MAP:London]]\n[[OPEN_BROWSER:https://example.com]]";
+        let raw = "Ich öffne London.\n[[OPEN_MAP:London]]\n[[OPEN_BROWSER:https://example.com]]\n[[AGENT_PS:Get-Date]]\n[[AGENT_CLICK:640,480]]\n[[AGENT_SCREEN]]";
         let (clean, dirs) = extract_llm_directives(raw);
         assert_eq!(clean, "Ich öffne London.");
-        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs.len(), 5);
+        assert!(matches!(
+            detect_agent_task_intent("Schau ob ein neues Windows Update verfügbar ist"),
+            Some(AgentEntryMode::MultiStepGoal(_))
+        ));
+        assert!(matches!(
+            detect_agent_task_intent("/ps Get-Process"),
+            Some(AgentEntryMode::DirectPowerShell(_))
+        ));
     }
 
     #[test]

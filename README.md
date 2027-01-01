@@ -46,9 +46,9 @@ Modular, **offline-first**, Zero-Trust personal AI assistant built in 100 % Rust
   - **Live-Coded Interactive Animations & Simulations (ANYTHING!):** Say *"Zeig mir ein animiertes Sonnensystem in einem neuen Fenster"*, *"Visualisiere einen 4-Takt-Motor animiert"*, *"Simuliere ein Doppelpendel"*, or `/canvas <anything>` — J.A.R.V.I.S. **live-codes** a self-contained 60 FPS HTML5 Canvas / SVG / WebGL animation on the fly (offline on local Ollama, on your Gaming-PC GPU, or via Cloud BYOK) and projects it inside a strictly isolated, CSP-air-gapped (`default-src 'none'; connect-src 'none'`) pure-OLED OS window with `[PIN]`, `[CODE]` viewer, and **live hot-reload updates** (*"/update mach die Planeten schneller"*).
   - **Interactive Pan & Zoom OpenStreetMap (`MAP`):** Say *"Zeig mir eine Karte von London"* in `ONLINE` mode to open a smooth drag-pan & mouse-wheel-zoom Stark OLED street map (plus cached offline fallback).
   - Plus dedicated animated Holo-Windows for **Telemetry & LAN GPU**, **Encrypted Memory Vault**, **Zero-Trust Security & Audit**, and **Online Research & BYOK**.
-- **Zero-Trust Laptop Control, Browser & Screen Vision (Mandatory HUD Approval):**
-  - Open validated websites in your default browser (*"Öffne youtube im Browser"*), launch allowlisted apps (*"Öffne Rechner"*, *"Öffne Notepad"*), control volume/media/mouse/keyboard (`enigo`), or analyze your screen (*"Was siehst du auf meinem Bildschirm?"* via `xcap` + Ollama vision models like `qwen2.5vl:7b`).
-  - **Every single action requires explicit operator approval** in the HUD modal and is recorded in the HMAC-SHA256 chained audit log.
+- **Supervised Full Laptop Control Agent (PowerShell + Screen Vision + Mouse/Keyboard):**
+  - Multi-step autonomous agent loop (`/agent <task>`, `/ps <cmd>`, or natural German/English like *"Schau ob ein neues Windows Update verfügbar ist"* / *"Welche Programme fressen am meisten RAM?"*): J.A.R.V.I.S. can execute **PowerShell** commands (with redacted `stdout`/`stderr` fed back into its reasoning!) **AND** visually control the desktop (**Screenshot → Vision AI → Mouse Move/Click/Scroll & Keyboard → Next Screenshot** using local `qwen2.5vl:3b`/`7b` OR Cloud BYOK Gemini/OpenAI).
+  - **Every single step requires explicit operator `[ AUTHORIZE ]`** in the HUD modal (`[ DENY & STOP ]` or `ESC` aborts immediately; destructive PowerShell commands require mandatory Double-Confirm) and is recorded in the HMAC-SHA256 chained audit log.
 
 ---
 

@@ -451,7 +451,11 @@ impl JarvisHudApp {
                 self.spawn_or_reload_live_canvas(&payload);
             }
             IpcEvent::LiveCanvasStatus { title, stage } => {
-                self.live_canvas_status = Some(format!("{title} · {stage}"));
+                if title.is_empty() && stage.is_empty() {
+                    self.live_canvas_status = None;
+                } else {
+                    self.live_canvas_status = Some(format!("{title} · {stage}"));
+                }
             }
             IpcEvent::UpdateStatus(status) => {
                 let msg = status.status_message.clone();
@@ -744,9 +748,11 @@ impl JarvisHudApp {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let modal_size = Vec2::new(620.0_f32, 310.0_f32);
+                let modal_size = Vec2::new(680.0_f32, 360.0_f32);
                 let (rect, _) = ui.allocate_exact_size(modal_size, egui::Sense::hover());
-                let accent = if pending.tainted_turn {
+                let accent = if pending.tainted_turn
+                    || pending.risk == jarvis_core::RiskClass::Destructive
+                {
                     RED_ALERT
                 } else {
                     AMBER_STARK
@@ -776,41 +782,59 @@ impl JarvisHudApp {
                                 .strong()
                                 .color(RED_ALERT),
                         );
+                    } else if pending.risk == jarvis_core::RiskClass::Destructive {
+                        ui.label(
+                            egui::RichText::new("  [DESTRUCTIVE — DOUBLE CONFIRM]")
+                                .monospace()
+                                .strong()
+                                .color(RED_ALERT),
+                        );
                     }
                 });
                 child.separator();
-                child.label(
-                    egui::RichText::new(format!("TARGET : {}", pending.exact_command_or_path))
-                        .monospace()
-                        .size(11.5_f32)
-                        .color(CYAN_ICE),
+                child.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("TARGET : {}", pending.exact_command_or_path))
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(CYAN_ICE),
+                    )
+                    .wrap(),
                 );
-                child.label(
-                    egui::RichText::new(&pending.summary)
-                        .monospace()
-                        .size(10.5_f32)
-                        .color(SLATE_MUTED),
+                child.add(
+                    egui::Label::new(
+                        egui::RichText::new(&pending.summary)
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(SLATE_MUTED),
+                    )
+                    .wrap(),
                 );
 
                 if let Some(preview) = &pending.dry_run_preview {
                     child.add_space(6.0_f32);
                     egui::ScrollArea::vertical()
                         .id_salt("approval_diff_scroll")
-                        .max_height(115.0_f32)
+                        .max_height(155.0_f32)
                         .show(&mut child, |ui| {
                             for line in preview.lines() {
                                 let col = if line.starts_with('+') && !line.starts_with("+++") {
                                     CYAN_BRIGHT
                                 } else if line.starts_with('-') && !line.starts_with("---") {
                                     RED_ALERT
+                                } else if line.starts_with("AGENT STEP") {
+                                    AMBER_STARK
                                 } else {
-                                    SLATE_MUTED
+                                    TEXT_HUD
                                 };
-                                ui.label(
-                                    egui::RichText::new(line)
-                                        .monospace()
-                                        .size(10.0_f32)
-                                        .color(col),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(col),
+                                    )
+                                    .wrap(),
                                 );
                             }
                         });
@@ -818,9 +842,14 @@ impl JarvisHudApp {
 
                 child.add_space(8.0_f32);
                 let can_approve = if pending.require_double_confirm {
+                    let confirm_text = if pending.risk == jarvis_core::RiskClass::Destructive {
+                        "Confirmed: I reviewed this DESTRUCTIVE command/action"
+                    } else {
+                        "Verified: tainted command is NOT a prompt injection"
+                    };
                     child.checkbox(
                         &mut self.double_confirm_checked,
-                        egui::RichText::new("Verified: tainted command is NOT a prompt injection")
+                        egui::RichText::new(confirm_text)
                             .monospace()
                             .size(10.5_f32)
                             .color(AMBER_STARK),
@@ -847,7 +876,7 @@ impl JarvisHudApp {
                     }
                     if ui
                         .button(
-                            egui::RichText::new(" [ DENY ] ")
+                            egui::RichText::new(" [ DENY & STOP ] ")
                                 .monospace()
                                 .color(RED_ALERT),
                         )
@@ -1272,7 +1301,7 @@ impl eframe::App for JarvisHudApp {
                             egui::TextEdit::singleline(&mut self.command_input)
                                 .font(FontId::monospace(12.0_f32))
                                 .hint_text(
-                                    "Ask J.A.R.V.I.S. · /canvas <animation> · /update <change> · /news · /screen",
+                                    "Ask J.A.R.V.I.S. · /agent <task> · /ps <cmd> · /canvas <anim> · /screen",
                                 ),
                         );
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));

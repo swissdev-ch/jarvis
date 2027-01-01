@@ -9,10 +9,12 @@
 use std::io::Cursor;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use base64::Engine as _;
-use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use image::ImageFormat;
+use jarvis_security::SecretRedactor;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -30,6 +32,11 @@ pub enum DesktopAction {
     LaunchApp {
         app_id: String,
     },
+    /// Operator-authorized Windows PowerShell command (ALWAYS requires HUD Approval;
+    /// destructive commands escalate to `RiskClass::Destructive` + Double-Confirm).
+    RunPowerShell {
+        command: String,
+    },
     MouseMove {
         x: i32,
         y: i32,
@@ -43,6 +50,9 @@ pub enum DesktopAction {
         y: Option<i32>,
         right_button: bool,
         double_click: bool,
+    },
+    MouseScroll {
+        delta: i32,
     },
     TypeText {
         text: String,
@@ -60,6 +70,11 @@ impl DesktopAction {
             Self::OpenBrowser { url } => format!("OPEN BROWSER: {url}"),
             Self::OpenWindowsSettings { uri } => format!("OPEN WINDOWS SETTINGS: {uri}"),
             Self::LaunchApp { app_id } => format!("LAUNCH ALLOWLISTED APP: {app_id}"),
+            Self::RunPowerShell { command } => {
+                let single_line = command.replace(['\r', '\n'], " ");
+                let preview: String = single_line.chars().take(120).collect();
+                format!("POWERSHELL: {preview}")
+            }
             Self::MouseMove { x, y } => format!("MOUSE MOVE -> ({x}, {y})"),
             Self::MouseMoveRelative { dx, dy } => format!("MOUSE MOVE RELATIVE -> ({dx:+}, {dy:+})"),
             Self::MouseClick {
@@ -75,6 +90,7 @@ impl DesktopAction {
                     _ => format!("MOUSE {btn} {kind} at current cursor"),
                 }
             }
+            Self::MouseScroll { delta } => format!("MOUSE SCROLL (delta={delta:+})"),
             Self::TypeText { text } => {
                 let preview: String = text.chars().take(60).collect();
                 format!("KEYBOARD TYPE: \"{preview}\"")
@@ -85,6 +101,94 @@ impl DesktopAction {
             }
         }
     }
+}
+
+/// Detects potentially destructive PowerShell operations so policy ALWAYS enforces
+/// `RiskClass::Destructive` + Double-Confirm in the HUD before execution.
+#[must_use]
+pub fn is_destructive_powershell(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let markers = [
+        "remove-item",
+        "rm ",
+        "del ",
+        "erase ",
+        "rmdir",
+        "format-",
+        "clear-disk",
+        "diskpart",
+        "bcdedit",
+        "stop-computer",
+        "restart-computer",
+        "shutdown",
+        "reg delete",
+        "remove-itemproperty",
+        "stop-process",
+        "taskkill",
+        "cipher /w",
+        "takeown",
+        "icacls",
+        "net user",
+        "set-executionpolicy",
+    ];
+    markers.iter().any(|m| lower.contains(m))
+}
+
+/// Executes an operator-approved PowerShell command with a hard 30 s timeout, `kill_on_drop`,
+/// and automatic secret redaction on captured output so J.A.R.V.I.S. can inspect real results.
+pub async fn execute_approved_powershell(command: &str) -> Result<String, ToolError> {
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        command,
+    ])
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| ToolError::TimedOut(30))??;
+
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let stderr_raw = String::from_utf8_lossy(&output.stderr);
+    let stdout = SecretRedactor::redact(&stdout_raw);
+    let stderr = SecretRedactor::redact(&stderr_raw);
+
+    let mut combined = String::new();
+    combined.push_str(&format!(
+        "EXIT CODE: {}\n",
+        output
+            .status
+            .code()
+            .map_or_else(|| "terminated".to_owned(), |c| c.to_string())
+    ));
+    if !stdout.trim().is_empty() {
+        combined.push_str("STDOUT:\n");
+        combined.push_str(stdout.trim());
+        combined.push('\n');
+    }
+    if !stderr.trim().is_empty() {
+        combined.push_str("STDERR:\n");
+        combined.push_str(stderr.trim());
+        combined.push('\n');
+    }
+    if stdout.trim().is_empty() && stderr.trim().is_empty() {
+        combined.push_str("(no output)\n");
+    }
+
+    // Bound output cleanly to 3800 chars so LLM context & HUD stay crisp
+    if combined.len() > 3800 {
+        let mut cut = 3800;
+        while cut > 0 && !combined.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        combined.truncate(cut);
+        combined.push_str("\n...[output truncated]");
+    }
+    Ok(combined)
 }
 
 /// Strictly validates a Windows Settings URI (`ms-settings:...`) against a static allowlist.
@@ -224,6 +328,10 @@ pub fn execute_approved_desktop_action(
             Command::new(exe).spawn()?;
             Ok((format!("Launched allowlisted application: {exe}"), None))
         }
+        DesktopAction::RunPowerShell { .. } => Err(ToolError::ArgumentNotAllowed {
+            binary: "powershell".to_owned(),
+            arg: "RunPowerShell must be executed via async execute_approved_powershell".to_owned(),
+        }),
         DesktopAction::MouseMove { x, y } => {
             let mut enigo = Enigo::new(&Settings::default())
                 .map_err(|e| ToolError::Io(std::io::Error::other(format!("enigo init: {e}"))))?;
@@ -268,6 +376,14 @@ pub fn execute_approved_desktop_action(
             }
             Ok((action.describe(), None))
         }
+        DesktopAction::MouseScroll { delta } => {
+            let mut enigo = Enigo::new(&Settings::default())
+                .map_err(|e| ToolError::Io(std::io::Error::other(format!("enigo init: {e}"))))?;
+            enigo
+                .scroll(*delta, Axis::Vertical)
+                .map_err(|e| ToolError::Io(std::io::Error::other(format!("mouse scroll: {e}"))))?;
+            Ok((format!("Scrolled mouse wheel by {delta:+}"), None))
+        }
         DesktopAction::TypeText { text } => {
             let mut enigo = Enigo::new(&Settings::default())
                 .map_err(|e| ToolError::Io(std::io::Error::other(format!("enigo init: {e}"))))?;
@@ -300,6 +416,12 @@ fn execute_key_combo(combo: &str) -> Result<(), ToolError> {
         "enter" | "return" => click(&mut enigo, Key::Return),
         "escape" | "esc" => click(&mut enigo, Key::Escape),
         "tab" => click(&mut enigo, Key::Tab),
+        "backspace" => click(&mut enigo, Key::Backspace),
+        "space" => click(&mut enigo, Key::Space),
+        "up" => click(&mut enigo, Key::UpArrow),
+        "down" => click(&mut enigo, Key::DownArrow),
+        "left" => click(&mut enigo, Key::LeftArrow),
+        "right" => click(&mut enigo, Key::RightArrow),
         "win" | "meta" => click(&mut enigo, Key::Meta),
         "media_play" | "play_pause" => click(&mut enigo, Key::MediaPlayPause),
         "media_next" => click(&mut enigo, Key::MediaNextTrack),
@@ -313,7 +435,21 @@ fn execute_key_combo(combo: &str) -> Result<(), ToolError> {
             let _ = enigo.key(Key::Alt, Direction::Release);
             Ok(())
         }
-        "ctrl+c" | "ctrl+v" | "ctrl+a" | "ctrl+s" | "ctrl+w" | "ctrl+t" => {
+        "alt+f4" => {
+            let _ = enigo.key(Key::Alt, Direction::Press);
+            let _ = enigo.key(Key::F4, Direction::Click);
+            let _ = enigo.key(Key::Alt, Direction::Release);
+            Ok(())
+        }
+        "win+i" | "win+r" | "win+d" | "win+e" => {
+            if let Some(ch) = lower.chars().last() {
+                let _ = enigo.key(Key::Meta, Direction::Press);
+                let _ = enigo.key(Key::Unicode(ch), Direction::Click);
+                let _ = enigo.key(Key::Meta, Direction::Release);
+            }
+            Ok(())
+        }
+        "ctrl+c" | "ctrl+v" | "ctrl+a" | "ctrl+s" | "ctrl+w" | "ctrl+t" | "ctrl+l" | "ctrl+f" => {
             if let Some(ch) = lower.chars().last() {
                 let _ = enigo.key(Key::Control, Direction::Press);
                 let _ = enigo.key(Key::Unicode(ch), Direction::Click);
@@ -345,5 +481,12 @@ mod tests {
         assert_eq!(resolve_allowlisted_app("notepad").ok(), Some("notepad.exe"));
         assert_eq!(resolve_allowlisted_app("rechner").ok(), Some("calc.exe"));
         assert!(resolve_allowlisted_app("powershell.exe").is_err());
+    }
+
+    #[test]
+    fn destructive_powershell_classifier_flags_high_risk_commands() {
+        assert!(is_destructive_powershell("Remove-Item -Recurse C:\\Temp\\foo"));
+        assert!(is_destructive_powershell("Stop-Process -Name notepad -Force"));
+        assert!(!is_destructive_powershell("Get-Process | Select-Object -First 5 Name"));
     }
 }

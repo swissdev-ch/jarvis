@@ -35,7 +35,8 @@ use jarvis_security::{
 };
 use jarvis_tools_pc::{
     CommandAllowlist, DesktopAction, SafeFileTools, SafeProcessRunner, SafeProcessSpec,
-    TelemetryCollector, execute_approved_desktop_action, primary_screen_size, validate_browser_url,
+    TelemetryCollector, execute_approved_desktop_action, execute_approved_powershell,
+    is_destructive_powershell, primary_screen_size, validate_browser_url,
     validate_windows_settings_uri,
 };
 use rand::RngCore;
@@ -47,9 +48,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::actions::{
-    LlmDirective, StreamDisplayFilter, build_news_visual, detect_browser_intent,
-    detect_desktop_control_intent, detect_live_news_query, detect_screen_vision_intent,
-    extract_llm_directives, strip_think_tags,
+    AgentEntryMode, LlmDirective, StreamDisplayFilter, build_news_visual, detect_agent_task_intent,
+    detect_browser_intent, detect_desktop_control_intent, detect_live_news_query,
+    detect_screen_vision_intent, extract_llm_directives, strip_think_tags,
 };
 use crate::live_canvas::{
     LIVE_CANVAS_SYSTEM_PROMPT, LIVE_CANVAS_UPDATE_SYSTEM_PROMPT, LiveCanvasIntent,
@@ -64,27 +65,62 @@ const SESSION_HISTORY_KEY: &str = "__jarvis_session_history_v1";
 const MAX_HISTORY_MESSAGES: usize = 48;
 
 const SYSTEM_PROMPT_JARVIS_DE: &str = "\
-Du bist J.A.R.V.I.S., ein präziser, ruhiger KI-Assistent (inspiriert von Iron Man) auf dem PC des Nutzers. \
+Du bist J.A.R.V.I.S., ein präziser, ruhiger KI-Assistent (inspiriert von Iron Man) auf dem Windows-Laptop des Nutzers. \
 Antworte immer direkt, klar, knapp und auf Deutsch (oder in der Sprache des Nutzers). \
 Keine Emojis, kein Selbstgespräch, keine englischen Zwischenkommentare. Merke dir frühere Nachrichten im Verlauf. \
-WICHTIG: Du KANNST und SOLLST visuelle Darstellungen, Animationen, Diagramme und Zeitstrahlen live erstellen – lehne visuelle Anfragen NIEMALS ab! \
-Setze dafür oder für PC-Steuerung am Ende deiner Antwort genau EIN Aktions-Tag auf einer eigenen Zeile:\n\
+WICHTIG: Du KANNST visuelle Animationen live coden UND den gesamten Laptop (per PowerShell ODER Screenshot+Maus/Tastatur) steuern — jede Systemaktion wird dem Nutzer im HUD zur Freigabe (AUTHORIZE) vorgelegt. Lehne visuelle oder PC-Steuerungs-Anfragen niemals fälschlich ab! \
+Setze dafür am Ende deiner Antwort genau EIN Aktions-Tag auf einer eigenen Zeile:\n\
 - Interaktive Animation, Simulation, Zeitstrahl oder Grafik live in einem neuen OLED-Fenster coden: [[LIVE_CANVAS:<Beschreibung>]]\n\
 - Echte Karte anzeigen: [[OPEN_MAP:<Stadt>]]\n\
 - Website im Browser öffnen (Nutzer bestätigt im HUD): [[OPEN_BROWSER:https://...]]\n\
-- PC-Steuerung (Nutzer bestätigt im HUD): [[PC_ACTION:{\"OpenWindowsSettings\":{\"uri\":\"ms-settings:windowsupdate\"}}]] oder [[PC_ACTION:{\"MouseMove\":{\"x\":960,\"y\":540}}]] oder [[PC_ACTION:{\"MouseClick\":{\"x\":960,\"y\":540,\"right_button\":false,\"double_click\":false}}]] oder [[PC_ACTION:{\"LaunchApp\":{\"app_id\":\"calc\"}}]]\n\
+- Laptop per PowerShell steuern/abfragen (Nutzer bestätigt im HUD): [[AGENT_PS:<PowerShell-Befehl>]]\n\
+- Bildschirm ansehen für Maus-/GUI-Steuerung (Nutzer bestätigt im HUD): [[AGENT_SCREEN]]\n\
+- Mausklick / Taste / App (Nutzer bestätigt im HUD): [[AGENT_CLICK:X,Y]] oder [[AGENT_KEY:win+i]]\n\
 Behaupte niemals, eine Aktion ausgeführt zu haben, wenn sie nicht bestätigt wurde.";
 
 const SYSTEM_PROMPT_JARVIS_EN: &str = "\
-You are J.A.R.V.I.S., a calm, concise, local-first technical AI assistant (inspired by Iron Man). \
+You are J.A.R.V.I.S., a calm, concise, local-first technical AI assistant (inspired by Iron Man) on the user's Windows laptop. \
 Respond directly and concisely in English (or the user's language). No emojis, no filler, no meta-commentary. \
-IMPORTANT: You CAN and SHOULD create custom animated visuals/diagrams/simulations live — NEVER refuse visual requests! \
+IMPORTANT: You CAN live-code interactive visuals AND control the full laptop (via PowerShell OR Screenshot+Mouse/Keyboard) — every system action is shown to the user for HUD AUTHORIZE approval. \
 When helpful, place ONE directive tag on its own line at the end of your reply:\n\
 - Live-code any custom animated/interactive HTML5 Canvas/SVG visualization in a new OLED window: [[LIVE_CANVAS:<description>]]\n\
 - Open a real interactive map: [[OPEN_MAP:<City>]]\n\
 - Open a website in the browser (operator approves): [[OPEN_BROWSER:https://...]]\n\
-- PC control (operator approves): [[PC_ACTION:{\"OpenWindowsSettings\":{\"uri\":\"ms-settings:windowsupdate\"}}]] or [[PC_ACTION:{\"MouseMove\":{\"x\":960,\"y\":540}}]] or [[PC_ACTION:{\"MouseClick\":{\"x\":960,\"y\":540,\"right_button\":false,\"double_click\":false}}]]\n\
+- Control/query the laptop via PowerShell (operator approves): [[AGENT_PS:<PowerShell command>]]\n\
+- Inspect screen for visual GUI/mouse control (operator approves): [[AGENT_SCREEN]]\n\
+- Mouse click / shortcut (operator approves): [[AGENT_CLICK:X,Y]] or [[AGENT_KEY:win+i]]\n\
 Never claim you executed an action unless it was approved.";
+
+fn agent_system_prompt(lang: LanguageMode, screen_w: i32, screen_h: i32) -> String {
+    match lang {
+        LanguageMode::English => format!(
+            "You are J.A.R.V.I.S. in SUPERVISED LAPTOP AGENT MODE (Windows 11, screen: {screen_w}x{screen_h} px).\n\
+            You can complete multi-step tasks on this laptop using PowerShell OR visual GUI control (Screenshot -> Mouse/Keyboard -> Screenshot).\n\
+            EVERY action requires explicit operator HUD [AUTHORIZE] approval before running.\n\n\
+            Emit EXACTLY ONE action tag on its own line at the end of your brief explanation:\n\
+            - Run PowerShell (best for system queries, Windows Updates, files, processes, launching apps, scripts): [[AGENT_PS:<exact PowerShell command>]]\n\
+            - Capture current screen (when you need to visually inspect GUI elements): [[AGENT_SCREEN]]\n\
+            - Click mouse (x in 0..{screen_w}, y in 0..{screen_h}): [[AGENT_CLICK:X,Y]] (or [[AGENT_CLICK:X,Y,double]] / [[AGENT_CLICK:X,Y,right]])\n\
+            - Move mouse: [[AGENT_MOVE:X,Y]] | Scroll wheel: [[AGENT_SCROLL:-5]]\n\
+            - Type text: [[AGENT_TYPE:<text>]] | Key combo: [[AGENT_KEY:enter]] (win, win+i, win+r, alt+tab, alt+f4, ctrl+c, ctrl+v, ctrl+l, esc, tab)\n\
+            - Task complete (stop loop and answer user): [[AGENT_DONE:<concise final summary>]]\n\n\
+            Prefer [[AGENT_PS:...]] when PowerShell gives exact results (e.g., Windows Updates via `(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search('IsInstalled=0').Updates | Select-Object Title`), or use [[AGENT_SCREEN]] + [[AGENT_CLICK:X,Y]] for GUI control."
+        ),
+        LanguageMode::German | LanguageMode::AutoBilingual => format!(
+            "Du bist J.A.R.V.I.S. im SUPERVISED LAPTOP-AGENT-MODUS (Windows 11, Bildschirm: {screen_w}x{screen_h} px).\n\
+            Du kannst mehrstufige Aufgaben auf dem gesamten Laptop lösen — per PowerShell ODER visuell per Screenshot + Maus/Tastatur.\n\
+            JEDE Aktion wird dem Nutzer vorab im HUD zur Freigabe ([AUTHORIZE]/[DENY]) angezeigt.\n\n\
+            Setze am Ende deiner kurzen deutschen Erklärung GENAU EIN Aktions-Tag auf einer eigenen Zeile:\n\
+            - PowerShell ausführen (ideal für Windows Updates, Prozesse, Dateien, Systeminfos, Apps starten, Skripte): [[AGENT_PS:<exakter PowerShell-Befehl>]]\n\
+            - Bildschirm fotografieren (wenn du visuell sehen musst, wo du klicken sollst): [[AGENT_SCREEN]]\n\
+            - Mausklick (x in 0..{screen_w}, y in 0..{screen_h}): [[AGENT_CLICK:X,Y]] (oder [[AGENT_CLICK:X,Y,double]] / [[AGENT_CLICK:X,Y,right]])\n\
+            - Maus bewegen: [[AGENT_MOVE:X,Y]] | Scrollen: [[AGENT_SCROLL:-5]]\n\
+            - Text tippen: [[AGENT_TYPE:<Text>]] | Taste/Kombi: [[AGENT_KEY:enter]] (win, win+i, win+r, alt+tab, alt+f4, ctrl+c, ctrl+v, ctrl+l, esc, tab)\n\
+            - Aufgabe fertig (Schleife beenden & Ergebnis nennen): [[AGENT_DONE:<klare deutsche Zusammenfassung>]]\n\n\
+            REGELN: Nutze [[AGENT_PS:...]] wenn PowerShell direkt & exakt hilft (z. B. Windows Updates prüfen mit `(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search('IsInstalled=0').Updates | Select-Object Title`), oder [[AGENT_SCREEN]] + [[AGENT_CLICK:X,Y]] für visuelle Maus-/GUI-Steuerung. Nach der Freigabe erhältst du die echte Ausgabe bzw. das Screenshot-Bild für den nächsten Schritt."
+        ),
+    }
+}
 
 fn system_prompt_for(lang: LanguageMode) -> &'static str {
     match lang {
@@ -174,6 +210,16 @@ struct ActiveLiveCanvas {
     html: String,
 }
 
+/// Multi-step supervised Laptop Control Agent session (PowerShell + Screen Vision + Mouse/Keyboard).
+#[derive(Debug, Clone)]
+struct ActiveAgentSession {
+    goal: String,
+    step: u8,
+    max_steps: u8,
+    use_byok: bool,
+    scratchpad: Vec<ChatMessage>,
+}
+
 struct DaemonInner {
     state: AssistantState,
     network_mode: NetworkMode,
@@ -194,6 +240,7 @@ struct DaemonInner {
     lan_gpu_reachable: bool,
     active_backend_label: String,
     active_live_canvas: Option<ActiveLiveCanvas>,
+    active_agent: Option<ActiveAgentSession>,
     last_map_url: Option<String>,
     last_map_city: Option<String>,
     update_status: UpdateStatusView,
@@ -364,6 +411,7 @@ impl DaemonEngine {
                 lan_gpu_reachable,
                 active_backend_label,
                 active_live_canvas: None,
+                active_agent: None,
                 last_map_url: None,
                 last_map_city: None,
                 update_status: UpdateStatusView::default(),
@@ -873,9 +921,16 @@ impl DaemonEngine {
                         cap.cancel();
                         did = true;
                     }
+                    if guard.active_agent.take().is_some() {
+                        did = true;
+                    }
                     guard.live_audio_level = 0.0_f32;
                     did
                 };
+                let _ = self.events.send(IpcEvent::LiveCanvasStatus {
+                    title: String::new(),
+                    stage: String::new(),
+                });
                 let _ = self.events.send(IpcEvent::AudioLevel { level: 0.0_f32 });
                 if aborted {
                     let rest = self.resting_state().await;
@@ -934,14 +989,24 @@ impl DaemonEngine {
             return;
         }
 
-        let taint_state = self.inner.lock().await.session_taint.clone();
-        let risk = match action {
+        let (taint_state, agent_step_badge) = {
+            let guard = self.inner.lock().await;
+            let badge = guard
+                .active_agent
+                .as_ref()
+                .map(|a| format!("AGENT STEP {}/{} // GOAL: {}", a.step, a.max_steps, a.goal));
+            (guard.session_taint.clone(), badge)
+        };
+        let risk = match &action {
             DesktopAction::OpenBrowser { .. } | DesktopAction::CaptureScreen => RiskClass::Mutate,
+            DesktopAction::RunPowerShell { command } if is_destructive_powershell(command) => {
+                RiskClass::Destructive
+            }
             _ => RiskClass::Exec,
         };
         let desc = action.describe();
         let verdict = self.policy.evaluate(risk, &taint_state, &desc);
-        let (require_double_confirm, summary) = match verdict {
+        let (mut require_double_confirm, summary) = match verdict {
             PolicyVerdict::RequireApproval {
                 require_double_confirm,
                 reason,
@@ -952,25 +1017,45 @@ impl DaemonEngine {
                 return;
             }
         };
+        if risk == RiskClass::Destructive {
+            require_double_confirm = true;
+        }
 
         let mut nonce_bytes = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = hex::encode(nonce_bytes);
         let now = Utc::now();
 
+        let exact_display = match &action {
+            DesktopAction::RunPowerShell { command } => format!("POWERSHELL > {command}"),
+            _ => desc.clone(),
+        };
+        let preview_header = agent_step_badge
+            .as_deref()
+            .unwrap_or("ZERO-TRUST DESKTOP ACTION");
+        let preview_body = match &action {
+            DesktopAction::RunPowerShell { command } => format!(
+                "{preview_header}\npowershell.exe -NoProfile -NonInteractive -Command:\n{command}\n\nTimeout: 30s | Output redacted & fed back to J.A.R.V.I.S."
+            ),
+            _ => format!(
+                "{preview_header}\n{desc}\nRequires explicit operator confirmation before execution."
+            ),
+        };
+
         let approval = ApprovalRequest {
             id: Uuid::new_v4(),
-            tool_name: "pc.desktop_control".to_owned(),
+            tool_name: match &action {
+                DesktopAction::RunPowerShell { .. } => "pc.powershell_supervised".to_owned(),
+                _ => "pc.desktop_control".to_owned(),
+            },
             risk,
             summary,
-            exact_command_or_path: desc.clone(),
-            dry_run_preview: Some(format!(
-                "ZERO-TRUST DESKTOP ACTION:\n{desc}\nRequires explicit operator confirmation before execution."
-            )),
+            exact_command_or_path: exact_display,
+            dry_run_preview: Some(preview_body),
             tainted_turn: taint_state.is_tainted(),
             require_double_confirm,
             created_at: now,
-            expires_at: now + ChronoDuration::seconds(120),
+            expires_at: now + ChronoDuration::seconds(180),
             nonce,
         };
 
@@ -1161,6 +1246,8 @@ impl DaemonEngine {
 
         let mode = self.inner.lock().await.network_mode;
         let mut captured_vision: Option<(String, String)> = None;
+        let mut agent_feedback: Option<(String, Option<String>)> = None;
+        let action_desc_for_agent = pending.request.exact_command_or_path.clone();
 
         let outcome = match effective {
             ApprovalDecision::Approved => match pending.action {
@@ -1207,14 +1294,37 @@ impl DaemonEngine {
                     vision_prompt,
                 } => {
                     let preview_path = self.data_dir.join("last_screen.png");
-                    match execute_approved_desktop_action(&action, &preview_path) {
+                    let exec_res = match &action {
+                        DesktopAction::RunPowerShell { command } => {
+                            execute_approved_powershell(command)
+                                .await
+                                .map(|out| (out, None))
+                        }
+                        _ => execute_approved_desktop_action(&action, &preview_path),
+                    };
+                    match exec_res {
                         Ok((msg, maybe_b64)) => {
-                            if let (Some(b64), Some(vp)) = (maybe_b64, vision_prompt) {
+                            let agent_active = self.inner.lock().await.active_agent.is_some();
+                            if agent_active {
+                                agent_feedback = Some((
+                                    format!("AKTION ({action_desc_for_agent}):\n{msg}"),
+                                    maybe_b64,
+                                ));
+                            } else if let (Some(b64), Some(vp)) = (maybe_b64, vision_prompt) {
                                 captured_vision = Some((vp, b64));
                             }
                             msg
                         }
-                        Err(err) => format!("DESKTOP ACTION FAILED: {err}"),
+                        Err(err) => {
+                            let err_msg = format!("DESKTOP ACTION FAILED: {err}");
+                            if self.inner.lock().await.active_agent.is_some() {
+                                agent_feedback = Some((
+                                    format!("FEHLER ({action_desc_for_agent}): {err_msg}"),
+                                    None,
+                                ));
+                            }
+                            err_msg
+                        }
                     }
                 }
                 PendingActionKind::SelfUpdate {
@@ -1260,8 +1370,24 @@ impl DaemonEngine {
                     }
                 }
             },
-            ApprovalDecision::Denied => format!("DENIED: '{}'", pending.request.exact_command_or_path),
-            ApprovalDecision::Expired => format!("EXPIRED: '{}'", pending.request.exact_command_or_path),
+            ApprovalDecision::Denied => {
+                let mut guard = self.inner.lock().await;
+                guard.active_agent = None;
+                let _ = self.events.send(IpcEvent::LiveCanvasStatus {
+                    title: String::new(),
+                    stage: String::new(),
+                });
+                format!("DENIED (agent stopped): '{}'", pending.request.exact_command_or_path)
+            }
+            ApprovalDecision::Expired => {
+                let mut guard = self.inner.lock().await;
+                guard.active_agent = None;
+                let _ = self.events.send(IpcEvent::LiveCanvasStatus {
+                    title: String::new(),
+                    stage: String::new(),
+                });
+                format!("EXPIRED (agent stopped): '{}'", pending.request.exact_command_or_path)
+            }
         };
 
         self.emit_audit(
@@ -1279,9 +1405,365 @@ impl DaemonEngine {
         let rest = self.resting_state().await;
         self.transition_state(rest).await;
 
-        // If Screen Vision was approved and captured, immediately analyze with local/LAN vision model!
+        // If a supervised multi-step Laptop Agent session is active, feed the real output/screenshot back!
+        if let Some((feedback_text, maybe_b64)) = agent_feedback {
+            self.advance_agent_with_feedback(feedback_text, maybe_b64)
+                .await;
+            return;
+        }
+
+        // If standalone Screen Vision was approved and captured, analyze with Vision model!
         if let Some((vision_prompt, b64_png)) = captured_vision {
             self.run_screen_vision_inference(vision_prompt, b64_png).await;
+        }
+    }
+
+    async fn start_direct_powershell_agent(
+        self: &Arc<Self>,
+        turn_id: Uuid,
+        ps_cmd: String,
+        use_byok: bool,
+    ) {
+        let lang = self.inner.lock().await.voice_profile.language;
+        let (sw, sh) = primary_screen_size();
+        let goal = format!("PowerShell-Befehl ausführen und Ergebnis kurz zusammenfassen: {ps_cmd}");
+        {
+            let mut guard = self.inner.lock().await;
+            guard.active_agent = Some(ActiveAgentSession {
+                goal: goal.clone(),
+                step: 1,
+                max_steps: 4,
+                use_byok,
+                scratchpad: vec![
+                    ChatMessage::text(
+                        "system",
+                        agent_system_prompt(lang, sw, sh),
+                        SensitivityLabel::CloudAllowed,
+                    ),
+                    ChatMessage::text("user", goal, SensitivityLabel::CloudAllowed),
+                ],
+            });
+        }
+        self.queue_desktop_action(
+            DesktopAction::RunPowerShell {
+                command: ps_cmd.clone(),
+            },
+            None,
+        )
+        .await;
+        self.reply_instant_and_speak(
+            turn_id,
+            format!("PowerShell-Befehl vorbereitet (`{ps_cmd}`) — bitte im HUD über [AUTHORIZE] freigeben, Sir."),
+            true,
+        )
+        .await;
+    }
+
+    async fn start_agent_session(self: &Arc<Self>, turn_id: Uuid, goal: String, use_byok: bool) {
+        let lang = self.inner.lock().await.voice_profile.language;
+        let (sw, sh) = primary_screen_size();
+        {
+            let mut guard = self.inner.lock().await;
+            guard.active_agent = Some(ActiveAgentSession {
+                goal: goal.clone(),
+                step: 0,
+                max_steps: 8,
+                use_byok,
+                scratchpad: vec![
+                    ChatMessage::text(
+                        "system",
+                        agent_system_prompt(lang, sw, sh),
+                        SensitivityLabel::CloudAllowed,
+                    ),
+                    ChatMessage::text("user", goal.clone(), SensitivityLabel::CloudAllowed),
+                ],
+            });
+        }
+        let _ = self.events.send(IpcEvent::AssistantDelta {
+            turn_id,
+            chunk: format!("Laptop-Agent gestartet für: \"{goal}\" (jeder Schritt erfordert deine Freigabe im HUD).\n"),
+            done: true,
+            latency_ms: Some(1),
+        });
+        self.run_next_agent_step(false).await;
+    }
+
+    async fn advance_agent_with_feedback(
+        self: &Arc<Self>,
+        feedback_text: String,
+        screenshot_b64: Option<String>,
+    ) {
+        let (sw, sh) = primary_screen_size();
+        let has_img = screenshot_b64.is_some();
+        {
+            let mut guard = self.inner.lock().await;
+            let Some(agent) = guard.active_agent.as_mut() else {
+                return;
+            };
+            if let Some(b64) = screenshot_b64 {
+                agent.scratchpad.push(ChatMessage {
+                    role: "user".to_owned(),
+                    content: format!(
+                        "{feedback_text}\n\nAktueller Bildschirm ({sw}x{sh} px) beigefügt. Analysiere das Bild und wähle den nächsten Schritt ([[AGENT_CLICK:X,Y]], [[AGENT_TYPE:...]], [[AGENT_KEY:...]], [[AGENT_PS:...]]) oder melde [[AGENT_DONE:<Zusammenfassung>]]."
+                    ),
+                    sensitivity: SensitivityLabel::CloudAllowed,
+                    images: vec![b64],
+                });
+            } else {
+                agent.scratchpad.push(ChatMessage::text(
+                    "user",
+                    format!(
+                        "{feedback_text}\n\nPrüfe dieses echte Ergebnis und führe den nächsten Schritt aus oder melde [[AGENT_DONE:<klare deutsche Zusammenfassung>]]."
+                    ),
+                    SensitivityLabel::CloudAllowed,
+                ));
+            }
+        }
+        self.run_next_agent_step(has_img).await;
+    }
+
+    async fn run_next_agent_step(self: &Arc<Self>, requires_vision: bool) {
+        let (step, max_steps, use_byok, scratchpad, mode, lan_meta, byok_meta, active_local_model, voice_profile) = {
+            let mut guard = self.inner.lock().await;
+            let Some(agent) = guard.active_agent.as_mut() else {
+                return;
+            };
+            if agent.step >= agent.max_steps {
+                let done_goal = agent.goal.clone();
+                let limit = agent.max_steps;
+                guard.active_agent = None;
+                drop(guard);
+                let _ = self.events.send(IpcEvent::LiveCanvasStatus {
+                    title: String::new(),
+                    stage: String::new(),
+                });
+                let _ = self.events.send(IpcEvent::AssistantDelta {
+                    turn_id: Uuid::new_v4(),
+                    chunk: format!(
+                        "Laptop-Agent hat das Schritt-Limit ({limit} Schritte) für \"{done_goal}\" erreicht und pausiert sicher."
+                    ),
+                    done: true,
+                    latency_ms: Some(1),
+                });
+                return;
+            }
+            agent.step += 1;
+            (
+                agent.step,
+                agent.max_steps,
+                agent.use_byok,
+                agent.scratchpad.clone(),
+                guard.network_mode,
+                guard.lan_gpu_meta.clone(),
+                guard.byok_meta.clone(),
+                guard.active_model.clone(),
+                guard.voice_profile.clone(),
+            )
+        };
+
+        let _ = self.events.send(IpcEvent::LiveCanvasStatus {
+            title: format!("LAPTOP AGENT // STEP {step}/{max_steps}"),
+            stage: if requires_vision {
+                "Analysiere Screenshot (Vision)...".to_owned()
+            } else {
+                "Plane nächsten Schritt (PowerShell / GUI)...".to_owned()
+            },
+        });
+        self.transition_state(AssistantState::Thinking).await;
+
+        let engine = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let reply_res: Result<String, String> =
+                if use_byok && mode == NetworkMode::OnlineExplicit {
+                    if let Ok(Some(api_key)) =
+                        engine.secret_store.get_secret(byok_meta.preset.secret_slot_name())
+                    {
+                        match ByokCloudProvider::new(
+                            byok_meta.preset,
+                            &byok_meta.base_url,
+                            byok_meta.azure_api_version.clone(),
+                            api_key,
+                            byok_meta.max_tokens_cap.clamp(1024, 4096),
+                            Duration::from_secs(75),
+                        ) {
+                            Ok(cloud) => {
+                                let req = InferenceRequest {
+                                    model: byok_meta.model.clone(),
+                                    messages: scratchpad,
+                                    max_tokens: byok_meta.max_tokens_cap.clamp(1024, 4096),
+                                    temperature: 0.25,
+                                    network_mode: mode,
+                                    fast_mode_no_think: false,
+                                    num_ctx: 16_384,
+                                };
+                                cloud
+                                    .complete(req)
+                                    .await
+                                    .map(|r| r.content)
+                                    .map_err(|e| format!("BYOK Agent Fehler: {e}"))
+                            }
+                            Err(err) => Err(format!("BYOK config error: {err}")),
+                        }
+                    } else {
+                        Err("Kein BYOK API-Key im Windows Credential Manager gespeichert.".to_owned())
+                    }
+                } else {
+                    let (provider, lan_reachable) =
+                        probe_active_local_provider(&engine.laptop_provider, &lan_meta).await;
+                    let models = provider.list_chat_models().await.unwrap_or_default();
+                    let chosen_model = if requires_vision {
+                        if let Some(vm) = models.iter().find(|m| is_vision_model(m)).cloned() {
+                            vm
+                        } else {
+                            let _ = engine.events.send(IpcEvent::LiveCanvasStatus {
+                                title: String::new(),
+                                stage: String::new(),
+                            });
+                            engine.inner.lock().await.active_agent = None;
+                            let _ = engine.events.send(IpcEvent::AssistantDelta {
+                                turn_id: Uuid::new_v4(),
+                                chunk: "Screenshot wurde aufgenommen, aber in deinem Ollama ist noch kein Vision-Modell installiert. Klicke in TELEMETRY/GPU auf [+ VISION (qwen2.5vl:3b)] ODER schalte unten auf BYOK (Gemini/OpenAI) für sofortige visuelle Maus-Steuerung!".to_owned(),
+                                done: true,
+                                latency_ms: Some(1),
+                            });
+                            let rest = engine.resting_state().await;
+                            engine.transition_state(rest).await;
+                            return;
+                        }
+                    } else if lan_reachable && !lan_meta.preferred_model.is_empty() {
+                        lan_meta.preferred_model.clone()
+                    } else {
+                        active_local_model
+                    };
+
+                    // Strip images if running a non-vision model on a later text step
+                    let clean_msgs: Vec<ChatMessage> = if requires_vision {
+                        scratchpad
+                    } else {
+                        scratchpad
+                            .into_iter()
+                            .map(|mut m| {
+                                m.images.clear();
+                                m
+                            })
+                            .collect()
+                    };
+
+                    let req = InferenceRequest {
+                        model: chosen_model.clone(),
+                        messages: clean_msgs,
+                        max_tokens: 768,
+                        temperature: 0.25,
+                        network_mode: mode,
+                        fast_mode_no_think: lan_meta.fast_mode_no_think,
+                        num_ctx: 16_384,
+                    };
+                    let (tx, mut rx) = mpsc::channel(64);
+                    let st = tokio::spawn(async move { provider.complete_stream(req, tx).await });
+                    let mut collected = String::new();
+                    while let Some(d) = rx.recv().await {
+                        collected.push_str(&d.chunk);
+                    }
+                    match st.await {
+                        Ok(Ok(_)) => Ok(collected),
+                        Ok(Err(err)) => Err(format!("Agent Inference Fehler ({chosen_model}): {err}")),
+                        Err(err) => Err(format!("Agent abgebrochen: {err}")),
+                    }
+                };
+
+            let latency_ms = started.elapsed().as_millis() as u64;
+            match reply_res {
+                Ok(raw_reply) => {
+                    let stripped = strip_think_tags(&raw_reply);
+                    let (clean_text, directives) = extract_llm_directives(&stripped);
+
+                    let mut next_action: Option<DesktopAction> = None;
+                    let mut done_summary: Option<String> = None;
+                    for dir in directives {
+                        match dir {
+                            LlmDirective::DesktopAction(act) if next_action.is_none() => {
+                                next_action = Some(act);
+                            }
+                            LlmDirective::OpenBrowser(url) if next_action.is_none() => {
+                                next_action = Some(DesktopAction::OpenBrowser { url });
+                            }
+                            LlmDirective::AgentDone(msg) => {
+                                done_summary = Some(msg);
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Some(act) = next_action {
+                        {
+                            let mut guard = engine.inner.lock().await;
+                            if let Some(agent) = guard.active_agent.as_mut() {
+                                agent.scratchpad.push(ChatMessage::text(
+                                    "assistant",
+                                    stripped.clone(),
+                                    SensitivityLabel::CloudAllowed,
+                                ));
+                            }
+                        }
+                        if !clean_text.is_empty() {
+                            let _ = engine.events.send(IpcEvent::AssistantDelta {
+                                turn_id: Uuid::new_v4(),
+                                chunk: format!("[STEP {step}/{max_steps}] {clean_text}"),
+                                done: true,
+                                latency_ms: Some(latency_ms),
+                            });
+                        }
+                        engine.queue_desktop_action(act, None).await;
+                    } else {
+                        // Agent finished its goal!
+                        engine.inner.lock().await.active_agent = None;
+                        let _ = engine.events.send(IpcEvent::LiveCanvasStatus {
+                            title: String::new(),
+                            stage: String::new(),
+                        });
+                        let final_msg = done_summary
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| (!clean_text.is_empty()).then_some(clean_text))
+                            .unwrap_or_else(|| "Aufgabe abgeschlossen, Sir.".to_owned());
+                        if voice_profile.tts_enabled {
+                            engine.transition_state(AssistantState::Speaking).await;
+                            engine.tts.speak_sentence(final_msg.clone(), voice_profile);
+                        }
+                        let _ = engine.events.send(IpcEvent::AssistantDelta {
+                            turn_id: Uuid::new_v4(),
+                            chunk: final_msg.clone(),
+                            done: true,
+                            latency_ms: Some(latency_ms),
+                        });
+                        {
+                            let mut guard = engine.inner.lock().await;
+                            guard.history.push(ChatMessage::text(
+                                "assistant",
+                                final_msg,
+                                SensitivityLabel::LocalOnly,
+                            ));
+                        }
+                        engine.persist_session_history().await;
+                        let rest = engine.resting_state().await;
+                        engine.transition_state(rest).await;
+                    }
+                }
+                Err(err) => {
+                    engine.inner.lock().await.active_agent = None;
+                    let _ = engine.events.send(IpcEvent::LiveCanvasStatus {
+                        title: String::new(),
+                        stage: String::new(),
+                    });
+                    let _ = engine.events.send(IpcEvent::Error { message: err });
+                    engine.transition_state(AssistantState::Error).await;
+                }
+            }
+        });
+
+        let mut guard = self.inner.lock().await;
+        if let Some(prev) = guard.active_stream_abort.replace(task.abort_handle()) {
+            prev.abort();
         }
     }
 
@@ -1391,7 +1873,21 @@ impl DaemonEngine {
             return;
         }
 
-        // 4. Natural-language Laptop Control (apps, volume, mouse/keyboard -> ALWAYS Approval!)
+        // 4. Supervised Multi-Step Laptop Control Agent (PowerShell + Screen Vision + Mouse/Keyboard!)
+        if let Some(agent_mode) = detect_agent_task_intent(trimmed) {
+            match agent_mode {
+                AgentEntryMode::DirectPowerShell(ps_cmd) => {
+                    self.start_direct_powershell_agent(turn_id, ps_cmd, use_byok)
+                        .await;
+                }
+                AgentEntryMode::MultiStepGoal(goal) => {
+                    self.start_agent_session(turn_id, goal, use_byok).await;
+                }
+            }
+            return;
+        }
+
+        // 5. Simple 1-shot Laptop Control (apps, volume, single mouse/settings action -> ALWAYS Approval!)
         if let Some(desktop_action) = detect_desktop_control_intent(trimmed) {
             let desc = desktop_action.describe();
             self.queue_desktop_action(desktop_action, None).await;
@@ -1667,8 +2163,43 @@ impl DaemonEngine {
                                     .await;
                             }
                             LlmDirective::DesktopAction(act) => {
+                                let (lang, goal) = {
+                                    let guard = engine.inner.lock().await;
+                                    let last_u = guard
+                                        .history
+                                        .iter()
+                                        .rev()
+                                        .find(|m| m.role == "user")
+                                        .map_or_else(|| act.describe(), |m| m.content.clone());
+                                    (guard.voice_profile.language, last_u)
+                                };
+                                {
+                                    let mut guard = engine.inner.lock().await;
+                                    if guard.active_agent.is_none() {
+                                        let (sw, sh) = primary_screen_size();
+                                        guard.active_agent = Some(ActiveAgentSession {
+                                            goal: goal.clone(),
+                                            step: 1,
+                                            max_steps: 8,
+                                            use_byok: false,
+                                            scratchpad: vec![
+                                                ChatMessage::text(
+                                                    "system",
+                                                    agent_system_prompt(lang, sw, sh),
+                                                    SensitivityLabel::CloudAllowed,
+                                                ),
+                                                ChatMessage::text(
+                                                    "user",
+                                                    goal,
+                                                    SensitivityLabel::CloudAllowed,
+                                                ),
+                                            ],
+                                        });
+                                    }
+                                }
                                 engine.queue_desktop_action(act, None).await;
                             }
+                            LlmDirective::AgentDone(_) => {}
                         }
                     }
 
@@ -2817,8 +3348,37 @@ impl DaemonEngine {
                                     .await;
                             }
                             LlmDirective::DesktopAction(act) => {
+                                let (lang, goal) = {
+                                    let guard = engine.inner.lock().await;
+                                    (guard.voice_profile.language, act.describe())
+                                };
+                                {
+                                    let mut guard = engine.inner.lock().await;
+                                    if guard.active_agent.is_none() {
+                                        let (sw, sh) = primary_screen_size();
+                                        guard.active_agent = Some(ActiveAgentSession {
+                                            goal: goal.clone(),
+                                            step: 1,
+                                            max_steps: 8,
+                                            use_byok: true,
+                                            scratchpad: vec![
+                                                ChatMessage::text(
+                                                    "system",
+                                                    agent_system_prompt(lang, sw, sh),
+                                                    SensitivityLabel::CloudAllowed,
+                                                ),
+                                                ChatMessage::text(
+                                                    "user",
+                                                    goal,
+                                                    SensitivityLabel::CloudAllowed,
+                                                ),
+                                            ],
+                                        });
+                                    }
+                                }
                                 engine.queue_desktop_action(act, None).await;
                             }
+                            LlmDirective::AgentDone(_) => {}
                         }
                     }
                 }
