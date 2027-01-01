@@ -8,7 +8,8 @@
 pub mod desktop_control;
 
 pub use desktop_control::{
-    DesktopAction, execute_approved_desktop_action, resolve_allowlisted_app, validate_browser_url,
+    DesktopAction, execute_approved_desktop_action, primary_screen_size, resolve_allowlisted_app,
+    validate_browser_url, validate_windows_settings_uri,
 };
 
 use std::collections::{HashMap, HashSet};

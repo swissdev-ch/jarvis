@@ -5,6 +5,7 @@ mod engine;
 mod ipc;
 mod live_canvas;
 mod map_atlas;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::Arc;

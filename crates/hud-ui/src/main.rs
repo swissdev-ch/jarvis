@@ -25,7 +25,7 @@ use egui::{Color32, CornerRadius, FontId, Key, Stroke, Vec2};
 use jarvis_core::{
     ApprovalDecision, ApprovalRequest, AssistantState, ByokConfigView, DynamicVisualScene,
     HoloWindowKind, IpcEvent, IpcRequest, LanGpuConfigView, LiveCanvasPayload, MapLocationPayload,
-    MemoryItemView, NetworkMode, ResearchResultView, TelemetrySnapshot,
+    MemoryItemView, NetworkMode, ResearchResultView, TelemetrySnapshot, UpdateStatusView,
 };
 use jarvis_tools_pc::TelemetryCollector;
 use uuid::Uuid;
@@ -165,6 +165,7 @@ struct JarvisHudApp {
     holo_windows: HoloWindowManager,
     live_canvas_procs: HashMap<String, Child>,
     live_canvas_status: Option<String>,
+    update_status: UpdateStatusView,
 }
 
 impl JarvisHudApp {
@@ -236,6 +237,7 @@ impl JarvisHudApp {
             holo_windows: HoloWindowManager::new(),
             live_canvas_procs: HashMap::new(),
             live_canvas_status: None,
+            update_status: UpdateStatusView::default(),
         }
     }
 
@@ -450,6 +452,21 @@ impl JarvisHudApp {
             }
             IpcEvent::LiveCanvasStatus { title, stage } => {
                 self.live_canvas_status = Some(format!("{title} · {stage}"));
+            }
+            IpcEvent::UpdateStatus(status) => {
+                let msg = status.status_message.clone();
+                let is_avail = status.update_available;
+                self.update_status = status;
+                self.push_audit(format!("[UPD ] {msg}"));
+                if is_avail {
+                    self.transcript.push(TranscriptEntry {
+                        turn_id: None,
+                        speaker: "SYS".to_owned(),
+                        color: AMBER_STARK,
+                        text: format!("{msg} — klicke oben auf [UPDATE], um direkt zu aktualisieren."),
+                        meta: Some("GITHUB".to_owned()),
+                    });
+                }
             }
             IpcEvent::LanGpuUpdated(cfg) => {
                 self.holo_windows.sync_lan_gpu_form(&cfg);
@@ -1042,14 +1059,12 @@ impl eframe::App for JarvisHudApp {
                         );
                         ui.add_space(10.0_f32);
 
-                        // Dynamic Animated Holo-Window Launchers (real separate OS windows!)
+                        // Core System Holo-Window Launchers (real separate OS windows)
                         for (kind, lbl) in [
                             (HoloWindowKind::Telemetry, "TELEMETRY/GPU"),
                             (HoloWindowKind::MemoryVault, "MEMORY"),
                             (HoloWindowKind::SecurityAudit, "SECURITY"),
                             (HoloWindowKind::ResearchByok, "RESEARCH/BYOK"),
-                            (HoloWindowKind::MapView, "MAP"),
-                            (HoloWindowKind::DynamicVisual, "VISUAL"),
                         ] {
                             let active = self.holo_windows.is_open(kind);
                             let col = if active { CYAN_BRIGHT } else { SLATE_MUTED };
@@ -1071,6 +1086,36 @@ impl eframe::App for JarvisHudApp {
                                         query: String::new(),
                                     });
                                 }
+                            }
+                        }
+
+                        // Built-in One-Click GitHub Auto-Updater button
+                        let (upd_lbl, upd_col) = if self.update_status.downloading {
+                            ("UPDATING...".to_owned(), AMBER_STARK)
+                        } else if self.update_status.update_available {
+                            let v = self
+                                .update_status
+                                .latest_version
+                                .as_deref()
+                                .unwrap_or("NEW");
+                            (format!("UPDATE v{v}"), AMBER_STARK)
+                        } else {
+                            ("UPDATE".to_owned(), SLATE_MUTED)
+                        };
+                        if ui
+                            .small_button(
+                                egui::RichText::new(upd_lbl)
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(upd_col),
+                            )
+                            .clicked()
+                            && self.ipc_connected
+                        {
+                            if self.update_status.update_available {
+                                let _ = self.bridge.send(IpcRequest::InstallLatestUpdate);
+                            } else {
+                                let _ = self.bridge.send(IpcRequest::CheckForUpdates);
                             }
                         }
 

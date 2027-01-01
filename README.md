@@ -29,8 +29,9 @@ Modular, **offline-first**, Zero-Trust personal AI assistant built in 100 % Rust
 ## Download & In-Place Updates (AMD/Intel x64 & ARM64)
 - **Windows x64 (AMD / Intel):** `JARVIS-Setup-x.y.z-win-x64.exe` unter [Releases](https://github.com/swissdev-ch/jarvis/releases)
 - **Windows ARM64:** `JARVIS-Setup-x.y.z-win-arm64.exe` unter [Releases](https://github.com/swissdev-ch/jarvis/releases)
+- **Built-In One-Click GitHub Auto-Updater (`UPDATE`):** Ab `v0.5.0` prüft J.A.R.V.I.S. im `ONLINE`-Modus direkt gegen [GitHub Releases](https://github.com/swissdev-ch/jarvis/releases), verifiziert die SHA-256-Prüfsumme des offiziellen x64/ARM64-Installers und aktualisiert sich nach HUD-Bestätigung automatisch in-place — kein manuelles Herunterladen mehr nötig.
 - **Saubere Updates:** Neue Installer-Versionen beenden laufende J.A.R.V.I.S.-Prozesse automatisch und **aktualisieren deine bestehende Installation direkt am selben Ort** – es entstehen niemals doppelte Installationen.
-- Während des Setups kannst du interaktiv auswählen, ob **lokale KI-Modelle (`Ollama` + `qwen3:4b`)** und **Offline-Stimmen (`Whisper Large-v3-Turbo` + `Piper DE/EN`)** automatisch eingerichtet werden sollen.
+- Während des Setups kannst du interaktiv auswählen, ob **lokale KI-Modelle (`Ollama` + `qwen3:8b` + Vision `qwen2.5vl:3b`)** und **Offline-Stimmen (`Whisper Large-v3-Turbo` + `Piper DE/EN`)** automatisch eingerichtet werden sollen.
 
 ---
 

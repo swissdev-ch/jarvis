@@ -102,6 +102,15 @@ pub fn detect_live_canvas_intent(prompt: &str, has_active_canvas: bool) -> Optio
         "animier",
         "simuliere",
         "simulier",
+        "erkläre mir visuell",
+        "erklär mir visuell",
+        "erklaere mir visuell",
+        "visuell erklären",
+        "visuell erklaeren",
+        "visuell zeigen",
+        "visuell darstellen",
+        "grafisch erklären",
+        "grafisch darstellen",
         "zeichne mir",
         "zeichne ein",
         "zeichne eine",
@@ -111,6 +120,7 @@ pub fn detect_live_canvas_intent(prompt: &str, has_active_canvas: bool) -> Optio
         "live-code",
         "live code",
         "visualize ",
+        "explain visually",
         "animate ",
         "simulate ",
         "draw an animated",
@@ -121,6 +131,9 @@ pub fn detect_live_canvas_intent(prompt: &str, has_active_canvas: bool) -> Optio
             topic: trimmed.to_owned(),
         });
     }
+
+    let is_about_vision_model =
+        lower.contains("visuelles modell") || lower.contains("vision modell") || lower.contains("vision-modell");
 
     let mentions_window_or_visual = lower.contains("neuen fenster")
         || lower.contains("neues fenster")
@@ -133,10 +146,14 @@ pub fn detect_live_canvas_intent(prompt: &str, has_active_canvas: bool) -> Optio
         || lower.contains("3d-modell")
         || lower.contains("interaktiv")
         || lower.contains("diagramm")
-        || lower.contains("visuell dar")
-        || lower.contains("grafisch dar");
+        || lower.contains("zeitstrahl")
+        || lower.contains("timeline")
+        || (!is_about_vision_model && lower.contains("visuell"))
+        || lower.contains("grafisch");
 
     let wants_display = lower.contains("zeig")
+        || lower.contains("erklär")
+        || lower.contains("erklaer")
         || lower.contains("stell")
         || lower.contains("mach")
         || lower.contains("erstell")
@@ -144,6 +161,7 @@ pub fn detect_live_canvas_intent(prompt: &str, has_active_canvas: bool) -> Optio
         || lower.contains("öffne")
         || lower.contains("oeffne")
         || lower.contains("show")
+        || lower.contains("explain")
         || lower.contains("create")
         || lower.contains("render")
         || lower.contains("plot");
@@ -274,7 +292,6 @@ pub fn build_interactive_osm_map_html(
   #map-wrap:active {{ cursor:grabbing; }}
   #tile-layer {{
     position:absolute; inset:0;
-    filter: sepia(35%) hue-rotate(158deg) saturate(2.3) contrast(1.22) brightness(1.08);
   }}
   .tile {{ position:absolute; width:256px; height:256px; user-select:none; pointer-events:none; background:#000000; }}
   #hud-canvas {{ position:absolute; inset:0; pointer-events:none; }}
@@ -490,6 +507,10 @@ mod tests {
         assert!(matches!(
             detect_live_canvas_intent("Ändere die Animation: mach die Planeten schneller", true),
             Some(LiveCanvasIntent::ModifyActive { .. })
+        ));
+        assert!(matches!(
+            detect_live_canvas_intent("Erkläre mir visuell, wie der Angriff von der USA auf Kuba ablief.", false),
+            Some(LiveCanvasIntent::CreateNew { .. })
         ));
         assert!(detect_live_canvas_intent("Wie spät ist es?", false).is_none());
     }

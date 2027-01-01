@@ -24,12 +24,19 @@ pub enum DesktopAction {
     OpenBrowser {
         url: String,
     },
+    OpenWindowsSettings {
+        uri: String,
+    },
     LaunchApp {
         app_id: String,
     },
     MouseMove {
         x: i32,
         y: i32,
+    },
+    MouseMoveRelative {
+        dx: i32,
+        dy: i32,
     },
     MouseClick {
         x: Option<i32>,
@@ -51,8 +58,10 @@ impl DesktopAction {
     pub fn describe(&self) -> String {
         match self {
             Self::OpenBrowser { url } => format!("OPEN BROWSER: {url}"),
+            Self::OpenWindowsSettings { uri } => format!("OPEN WINDOWS SETTINGS: {uri}"),
             Self::LaunchApp { app_id } => format!("LAUNCH ALLOWLISTED APP: {app_id}"),
             Self::MouseMove { x, y } => format!("MOUSE MOVE -> ({x}, {y})"),
+            Self::MouseMoveRelative { dx, dy } => format!("MOUSE MOVE RELATIVE -> ({dx:+}, {dy:+})"),
             Self::MouseClick {
                 x,
                 y,
@@ -76,6 +85,43 @@ impl DesktopAction {
             }
         }
     }
+}
+
+/// Strictly validates a Windows Settings URI (`ms-settings:...`) against a static allowlist.
+pub fn validate_windows_settings_uri(raw: &str) -> Result<&'static str, ToolError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ms-settings:" | "settings" | "einstellungen" => Ok("ms-settings:"),
+        "ms-settings:windowsupdate" | "windowsupdate" | "update" | "updates" => {
+            Ok("ms-settings:windowsupdate")
+        }
+        "ms-settings:network-wifi" | "wifi" | "wlan" | "network" => Ok("ms-settings:network-wifi"),
+        "ms-settings:bluetooth" | "bluetooth" => Ok("ms-settings:bluetooth"),
+        "ms-settings:display" | "display" | "bildschirm" | "anzeige" => Ok("ms-settings:display"),
+        "ms-settings:sound" | "sound" | "audio" => Ok("ms-settings:sound"),
+        "ms-settings:appsfeatures" | "apps" => Ok("ms-settings:appsfeatures"),
+        "ms-settings:powersleep" | "power" | "akku" | "energie" => Ok("ms-settings:powersleep"),
+        "ms-settings:privacy" | "privacy" | "datenschutz" => Ok("ms-settings:privacy"),
+        "ms-settings:about" | "about" | "system" => Ok("ms-settings:about"),
+        other => Err(ToolError::ArgumentNotAllowed {
+            binary: "open_windows_settings".to_owned(),
+            arg: other.to_owned(),
+        }),
+    }
+}
+
+/// Returns the primary display dimensions `(width, height)` in pixels (fallback `1920x1080`).
+#[must_use]
+pub fn primary_screen_size() -> (i32, i32) {
+    if let Ok(monitors) = xcap::Monitor::all()
+        && let Some(primary) = monitors
+            .iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+            .or_else(|| monitors.first())
+        && let (Ok(w), Ok(h)) = (primary.width(), primary.height())
+    {
+        return (w as i32, h as i32);
+    }
+    (1920, 1080)
 }
 
 /// Validates that a URL is strictly `http://` or `https://` before opening the browser.
@@ -168,6 +214,11 @@ pub fn execute_approved_desktop_action(
                 .map_err(|e| ToolError::Io(std::io::Error::other(format!("browser launch failed: {e}"))))?;
             Ok((format!("Opened in default browser: {safe_url}"), None))
         }
+        DesktopAction::OpenWindowsSettings { uri } => {
+            let safe_uri = validate_windows_settings_uri(uri)?;
+            Command::new("explorer.exe").arg(safe_uri).spawn()?;
+            Ok((format!("Opened Windows Settings: {safe_uri}"), None))
+        }
         DesktopAction::LaunchApp { app_id } => {
             let exe = resolve_allowlisted_app(app_id)?;
             Command::new(exe).spawn()?;
@@ -180,6 +231,14 @@ pub fn execute_approved_desktop_action(
                 .move_mouse(*x, *y, Coordinate::Abs)
                 .map_err(|e| ToolError::Io(std::io::Error::other(format!("mouse move: {e}"))))?;
             Ok((format!("Cursor moved to ({x}, {y})"), None))
+        }
+        DesktopAction::MouseMoveRelative { dx, dy } => {
+            let mut enigo = Enigo::new(&Settings::default())
+                .map_err(|e| ToolError::Io(std::io::Error::other(format!("enigo init: {e}"))))?;
+            enigo
+                .move_mouse(*dx, *dy, Coordinate::Rel)
+                .map_err(|e| ToolError::Io(std::io::Error::other(format!("mouse move rel: {e}"))))?;
+            Ok((format!("Cursor moved relative ({dx:+}, {dy:+})"), None))
         }
         DesktopAction::MouseClick {
             x,

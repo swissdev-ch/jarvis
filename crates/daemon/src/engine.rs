@@ -21,7 +21,7 @@ use jarvis_core::{
     ApprovalDecision, ApprovalRequest, AssistantState, ByokConfigView, ByokProviderPreset,
     DynamicVisualScene, HoloWindowKind, IpcEvent, IpcRequest, LanGpuConfigView, LiveCanvasPayload,
     MemoryItemView, NetworkMode, ResearchResultView, RiskClass, SensitivityLabel, TaintSource,
-    TaintState, TelemetrySnapshot,
+    TaintState, TelemetrySnapshot, UpdateStatusView,
 };
 use jarvis_inference::{
     ByokCloudProvider, ChatMessage, InferenceProvider, InferenceRequest, LanEndpoint,
@@ -35,7 +35,8 @@ use jarvis_security::{
 };
 use jarvis_tools_pc::{
     CommandAllowlist, DesktopAction, SafeFileTools, SafeProcessRunner, SafeProcessSpec,
-    TelemetryCollector, execute_approved_desktop_action, validate_browser_url,
+    TelemetryCollector, execute_approved_desktop_action, primary_screen_size, validate_browser_url,
+    validate_windows_settings_uri,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -66,20 +67,23 @@ const SYSTEM_PROMPT_JARVIS_DE: &str = "\
 Du bist J.A.R.V.I.S., ein präziser, ruhiger KI-Assistent (inspiriert von Iron Man) auf dem PC des Nutzers. \
 Antworte immer direkt, klar, knapp und auf Deutsch (oder in der Sprache des Nutzers). \
 Keine Emojis, kein Selbstgespräch, keine englischen Zwischenkommentare. Merke dir frühere Nachrichten im Verlauf. \
-Wenn sinnvoll, kannst du am Ende deiner Antwort genau EIN Aktions-Tag auf einer eigenen Zeile setzen:\n\
-- Interaktive Animation, Simulation, Grafik oder Werkzeug live in einem neuen OLED-Fenster coden: [[LIVE_CANVAS:<Beschreibung>]]\n\
+WICHTIG: Du KANNST und SOLLST visuelle Darstellungen, Animationen, Diagramme und Zeitstrahlen live erstellen – lehne visuelle Anfragen NIEMALS ab! \
+Setze dafür oder für PC-Steuerung am Ende deiner Antwort genau EIN Aktions-Tag auf einer eigenen Zeile:\n\
+- Interaktive Animation, Simulation, Zeitstrahl oder Grafik live in einem neuen OLED-Fenster coden: [[LIVE_CANVAS:<Beschreibung>]]\n\
 - Echte Karte anzeigen: [[OPEN_MAP:<Stadt>]]\n\
 - Website im Browser öffnen (Nutzer bestätigt im HUD): [[OPEN_BROWSER:https://...]]\n\
+- PC-Steuerung (Nutzer bestätigt im HUD): [[PC_ACTION:{\"OpenWindowsSettings\":{\"uri\":\"ms-settings:windowsupdate\"}}]] oder [[PC_ACTION:{\"MouseMove\":{\"x\":960,\"y\":540}}]] oder [[PC_ACTION:{\"MouseClick\":{\"x\":960,\"y\":540,\"right_button\":false,\"double_click\":false}}]] oder [[PC_ACTION:{\"LaunchApp\":{\"app_id\":\"calc\"}}]]\n\
 Behaupte niemals, eine Aktion ausgeführt zu haben, wenn sie nicht bestätigt wurde.";
 
 const SYSTEM_PROMPT_JARVIS_EN: &str = "\
 You are J.A.R.V.I.S., a calm, concise, local-first technical AI assistant (inspired by Iron Man). \
 Respond directly and concisely in English (or the user's language). No emojis, no filler, no meta-commentary. \
-Remember previous turns carefully. \
+IMPORTANT: You CAN and SHOULD create custom animated visuals/diagrams/simulations live — NEVER refuse visual requests! \
 When helpful, place ONE directive tag on its own line at the end of your reply:\n\
 - Live-code any custom animated/interactive HTML5 Canvas/SVG visualization in a new OLED window: [[LIVE_CANVAS:<description>]]\n\
 - Open a real interactive map: [[OPEN_MAP:<City>]]\n\
 - Open a website in the browser (operator approves): [[OPEN_BROWSER:https://...]]\n\
+- PC control (operator approves): [[PC_ACTION:{\"OpenWindowsSettings\":{\"uri\":\"ms-settings:windowsupdate\"}}]] or [[PC_ACTION:{\"MouseMove\":{\"x\":960,\"y\":540}}]] or [[PC_ACTION:{\"MouseClick\":{\"x\":960,\"y\":540,\"right_button\":false,\"double_click\":false}}]]\n\
 Never claim you executed an action unless it was approved.";
 
 fn system_prompt_for(lang: LanguageMode) -> &'static str {
@@ -151,6 +155,11 @@ enum PendingActionKind {
         action: DesktopAction,
         vision_prompt: Option<String>,
     },
+    SelfUpdate {
+        download_url: String,
+        asset_name: String,
+        sha256_digest: Option<String>,
+    },
 }
 
 struct PendingApproval {
@@ -186,6 +195,8 @@ struct DaemonInner {
     active_backend_label: String,
     active_live_canvas: Option<ActiveLiveCanvas>,
     last_map_url: Option<String>,
+    last_map_city: Option<String>,
+    update_status: UpdateStatusView,
     history: Vec<ChatMessage>,
 }
 
@@ -354,6 +365,8 @@ impl DaemonEngine {
                 active_backend_label,
                 active_live_canvas: None,
                 last_map_url: None,
+                last_map_city: None,
+                update_status: UpdateStatusView::default(),
                 history,
             }),
             laptop_provider,
@@ -651,6 +664,13 @@ impl DaemonEngine {
                     to: current_state,
                 });
                 self.emit_audit("hud", "set_network_mode", RiskClass::Mutate, &format!("{mode:?}"));
+                // When user explicitly unlocks ONLINE mode, run a silent non-blocking check for newer GitHub releases!
+                if mode == NetworkMode::OnlineExplicit {
+                    let eng = Arc::clone(self);
+                    tokio::spawn(async move {
+                        eng.check_github_updates(true).await;
+                    });
+                }
             }
             IpcRequest::ListMemories { query } => self.broadcast_memories(&query).await,
             IpcRequest::AddMemory { tier, key, content } => {
@@ -766,6 +786,15 @@ impl DaemonEngine {
             } => {
                 self.generate_live_canvas(Uuid::new_v4(), prompt, update_canvas_id, use_byok)
                     .await;
+            }
+            IpcRequest::CheckForUpdates => {
+                self.check_github_updates(false).await;
+            }
+            IpcRequest::InstallLatestUpdate => {
+                self.queue_self_update_approval().await;
+            }
+            IpcRequest::PullOllamaModel { model } => {
+                self.pull_local_ollama_model(model).await;
             }
             IpcRequest::SaveByokConfig {
                 preset,
@@ -887,12 +916,20 @@ impl DaemonEngine {
     }
 
     async fn queue_desktop_action(&self, action: DesktopAction, vision_prompt: Option<String>) {
-        // Pre-validate browser URLs so forbidden schemes never even reach approval!
+        // Pre-validate browser URLs & Windows Settings URIs so forbidden values never reach approval!
         if let DesktopAction::OpenBrowser { ref url } = action
             && let Err(err) = validate_browser_url(url)
         {
             let reason = format!("BROWSER LAUNCH BLOCKED: {err}");
             self.emit_audit("security", "open_browser", RiskClass::Exec, &reason);
+            let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
+            return;
+        }
+        if let DesktopAction::OpenWindowsSettings { ref uri } = action
+            && let Err(err) = validate_windows_settings_uri(uri)
+        {
+            let reason = format!("WINDOWS SETTINGS BLOCKED: {err}");
+            self.emit_audit("security", "open_windows_settings", RiskClass::Exec, &reason);
             let _ = self.events.send(IpcEvent::SecurityBlocked { reason });
             return;
         }
@@ -1180,6 +1217,48 @@ impl DaemonEngine {
                         Err(err) => format!("DESKTOP ACTION FAILED: {err}"),
                     }
                 }
+                PendingActionKind::SelfUpdate {
+                    download_url,
+                    asset_name,
+                    sha256_digest,
+                } => {
+                    {
+                        let mut guard = self.inner.lock().await;
+                        guard.update_status.downloading = true;
+                        guard.update_status.status_message =
+                            format!("Lade {asset_name} von GitHub herunter...");
+                        let _ = self
+                            .events
+                            .send(IpcEvent::UpdateStatus(guard.update_status.clone()));
+                    }
+                    match crate::updater::download_and_launch_update(
+                        &download_url,
+                        &asset_name,
+                        sha256_digest.as_deref(),
+                        mode,
+                    )
+                    .await
+                    {
+                        Ok(msg) => {
+                            let mut guard = self.inner.lock().await;
+                            guard.update_status.downloading = false;
+                            guard.update_status.status_message = msg.clone();
+                            let _ = self
+                                .events
+                                .send(IpcEvent::UpdateStatus(guard.update_status.clone()));
+                            msg
+                        }
+                        Err(err) => {
+                            let mut guard = self.inner.lock().await;
+                            guard.update_status.downloading = false;
+                            guard.update_status.status_message = format!("Update fehlgeschlagen: {err}");
+                            let _ = self
+                                .events
+                                .send(IpcEvent::UpdateStatus(guard.update_status.clone()));
+                            format!("UPDATE FAILED: {err}")
+                        }
+                    }
+                }
             },
             ApprovalDecision::Denied => format!("DENIED: '{}'", pending.request.exact_command_or_path),
             ApprovalDecision::Expired => format!("EXPIRED: '{}'", pending.request.exact_command_or_path),
@@ -1214,7 +1293,7 @@ impl DaemonEngine {
         let vision_model = models.iter().find(|m| is_vision_model(m)).cloned();
 
         let Some(model) = vision_model else {
-            let msg = "Screenshot wurde sicher aufgenommen (data/last_screen.png), aber in deinem Ollama ist noch kein Vision-Modell installiert.\nInstalliere z. B.:  ollama pull qwen2.5vl:7b  (oder  ollama pull llama3.2-vision) — dann kann J.A.R.V.I.S. deinen Bildschirm direkt sehen!";
+            let msg = "Screenshot wurde sicher aufgenommen (data/last_screen.png), aber in deinem Ollama ist noch kein Vision-Modell installiert.\nKlicke im Fenster TELEMETRY/GPU auf [INSTALL VISION: qwen2.5vl:3b] (oder führe 'ollama pull qwen2.5vl:3b' aus) — dann kann J.A.R.V.I.S. deinen Bildschirm sehen und die Maus visuell steuern!";
             let _ = self.events.send(IpcEvent::AssistantDelta {
                 turn_id,
                 chunk: msg.to_owned(),
@@ -1225,8 +1304,16 @@ impl DaemonEngine {
         };
 
         let lang = self.inner.lock().await.voice_profile.language;
+        let (screen_w, screen_h) = primary_screen_size();
+        let vision_sys = format!(
+            "{}\n\nBILDSCHIRM-AUFLÖSUNG: {screen_w}x{screen_h} Pixel. \
+            Analysiere das Screenshot-Bild präzise. Falls der Nutzer möchte, dass du auf ein Element klickst \
+            oder die Maus bewegst, berechne die exakten Pixel-Koordinaten (x in 0..{screen_w}, y in 0..{screen_h}) \
+            und setze am Ende deiner Antwort genau EIN Tag: [[PC_ACTION:{{\"MouseClick\":{{\"x\":X,\"y\":Y,\"right_button\":false,\"double_click\":false}}}}]]",
+            system_prompt_for(lang)
+        );
         let messages = vec![
-            ChatMessage::text("system", system_prompt_for(lang).to_owned(), SensitivityLabel::LocalOnly),
+            ChatMessage::text("system", vision_sys, SensitivityLabel::LocalOnly),
             ChatMessage {
                 role: "user".to_owned(),
                 content: prompt,
@@ -1285,9 +1372,14 @@ impl DaemonEngine {
             return;
         }
 
-        // 3. Natural-language Browser launch ("Öffne youtube im Browser", "Öffne nun die Karte im Browser")
-        let last_map_url = self.inner.lock().await.last_map_url.clone();
-        if let Some(url) = detect_browser_intent(trimmed, last_map_url.as_deref()) {
+        // 3. Natural-language Browser launch ("Öffne youtube im Browser", "Öffne die Karte auf Google Maps")
+        let (last_map_url, last_map_city) = {
+            let guard = self.inner.lock().await;
+            (guard.last_map_url.clone(), guard.last_map_city.clone())
+        };
+        if let Some(url) =
+            detect_browser_intent(trimmed, last_map_url.as_deref(), last_map_city.as_deref())
+        {
             self.queue_desktop_action(DesktopAction::OpenBrowser { url: url.clone() }, None)
                 .await;
             self.reply_instant_and_speak(
@@ -2096,8 +2188,164 @@ impl DaemonEngine {
                 self.queue_exec_action("powershell.exe -c whoami", false).await;
                 Some("Shell-Zugriff wurde durch Zero-Trust Allowlist blockiert.".to_owned())
             }
+            "/check-update" | "/update-app" => {
+                self.check_github_updates(false).await;
+                let msg = self.inner.lock().await.update_status.status_message.clone();
+                Some(msg)
+            }
             _ => None,
         }
+    }
+
+    async fn check_github_updates(&self, silent: bool) {
+        let mode = self.inner.lock().await.network_mode;
+        let current = env!("CARGO_PKG_VERSION");
+        match crate::updater::check_latest_github_release(current, mode).await {
+            Ok(view) => {
+                {
+                    let mut guard = self.inner.lock().await;
+                    guard.update_status = view.clone();
+                }
+                self.emit_audit(
+                    "updater",
+                    "check_github_release",
+                    RiskClass::ReadOnly,
+                    &view.status_message,
+                );
+                let _ = self.events.send(IpcEvent::UpdateStatus(view));
+            }
+            Err(err) => {
+                if !silent {
+                    let _ = self.events.send(IpcEvent::SecurityBlocked { reason: err });
+                }
+            }
+        }
+    }
+
+    async fn queue_self_update_approval(&self) {
+        let (mode, status) = {
+            let guard = self.inner.lock().await;
+            (guard.network_mode, guard.update_status.clone())
+        };
+        if mode != NetworkMode::OnlineExplicit {
+            let _ = self.events.send(IpcEvent::SecurityBlocked {
+                reason: "Air-Gap aktiv — schalte auf ONLINE, um das GitHub-Update herunterzuladen.".to_owned(),
+            });
+            return;
+        }
+        let (Some(url), Some(asset)) = (status.download_url, status.asset_name) else {
+            self.check_github_updates(false).await;
+            return;
+        };
+
+        let mut nonce_bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = hex::encode(nonce_bytes);
+        let now = Utc::now();
+        let ver = status.latest_version.unwrap_or_else(|| "latest".to_owned());
+        let sha_preview = status
+            .sha256_digest
+            .as_deref()
+            .unwrap_or("(github digest verified if present)");
+
+        let approval = ApprovalRequest {
+            id: Uuid::new_v4(),
+            tool_name: "system.github_self_update".to_owned(),
+            risk: RiskClass::Exec,
+            summary: format!("Download & install J.A.R.V.I.S. v{ver} from official GitHub Releases"),
+            exact_command_or_path: url.clone(),
+            dry_run_preview: Some(format!(
+                "OFFICIAL GITHUB SELF-UPDATE:\nAsset : {asset}\nSHA256: {sha_preview}\nMode  : /SILENT /CLOSEAPPLICATIONS (in-place upgrade + auto-relaunch)"
+            )),
+            tainted_turn: false,
+            require_double_confirm: false,
+            created_at: now,
+            expires_at: now + ChronoDuration::seconds(180),
+            nonce,
+        };
+
+        {
+            let mut guard = self.inner.lock().await;
+            guard.pending_approvals.insert(
+                approval.id,
+                PendingApproval {
+                    request: approval.clone(),
+                    action: PendingActionKind::SelfUpdate {
+                        download_url: url,
+                        asset_name: asset,
+                        sha256_digest: status.sha256_digest,
+                    },
+                },
+            );
+        }
+        self.transition_state(AssistantState::AwaitingApproval).await;
+        let _ = self.events.send(IpcEvent::ApprovalQueued(approval));
+    }
+
+    async fn pull_local_ollama_model(self: &Arc<Self>, model: String) {
+        let trimmed = model.trim().to_owned();
+        let safe_model = !trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '-' | '_' | '/'));
+        if !safe_model {
+            let _ = self.events.send(IpcEvent::SecurityBlocked {
+                reason: format!("Invalid Ollama model name: '{trimmed}'"),
+            });
+            return;
+        }
+        let mode = self.inner.lock().await.network_mode;
+        if mode != NetworkMode::OnlineExplicit {
+            let _ = self.events.send(IpcEvent::SecurityBlocked {
+                reason: "Air-Gap aktiv — schalte auf ONLINE, um das Vision-Modell über Ollama herunterzuladen.".to_owned(),
+            });
+            return;
+        }
+
+        let _ = self.events.send(IpcEvent::LiveCanvasStatus {
+            title: format!("OLLAMA PULL: {trimmed}"),
+            stage: "Lade lokales Modell herunter (bitte kurz warten)...".to_owned(),
+        });
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let status = tokio::process::Command::new("ollama")
+                .args(["pull", &trimmed])
+                .status()
+                .await;
+            match status {
+                Ok(s) if s.success() => {
+                    engine.emit_audit("inference", "ollama_pull", RiskClass::Mutate, &trimmed);
+                    let lan_meta = engine.inner.lock().await.lan_gpu_meta.clone();
+                    let (provider, reachable) =
+                        probe_active_local_provider(&engine.laptop_provider, &lan_meta).await;
+                    let models = provider.list_chat_models().await.unwrap_or_default();
+                    let active_model = {
+                        let mut guard = engine.inner.lock().await;
+                        guard.lan_gpu_reachable = reachable;
+                        guard.available_models.clone_from(&models);
+                        guard.active_model.clone()
+                    };
+                    let _ = engine.events.send(IpcEvent::ModelsUpdated {
+                        active_model,
+                        available_models: models,
+                    });
+                    let _ = engine.events.send(IpcEvent::LiveCanvasStatus {
+                        title: format!("OLLAMA READY: {trimmed}"),
+                        stage: "Vision-Modell installiert und einsatzbereit!".to_owned(),
+                    });
+                }
+                Ok(s) => {
+                    let _ = engine.events.send(IpcEvent::Error {
+                        message: format!("ollama pull {trimmed} failed (exit {:?})", s.code()),
+                    });
+                }
+                Err(err) => {
+                    let _ = engine.events.send(IpcEvent::Error {
+                        message: format!("ollama CLI nicht gefunden: {err}"),
+                    });
+                }
+            }
+        });
     }
 
     async fn open_map_projection(&self, query: &str, zoom: Option<u8>) -> String {
@@ -2108,6 +2356,7 @@ impl DaemonEngine {
                 {
                     let mut guard = self.inner.lock().await;
                     guard.last_map_url = Some(payload.openstreetmap_url.clone());
+                    guard.last_map_city = Some(payload.city.clone());
                 }
                 let has_real_tiles = payload.tile_png_path.is_some();
                 let title = format!(

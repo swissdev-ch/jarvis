@@ -402,6 +402,20 @@ fn render_telemetry_body(
             {
                 outbound.push(IpcRequest::RefreshModels);
             }
+            if ui
+                .small_button(
+                    egui::RichText::new("+ VISION (qwen2.5vl:3b)")
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(AMBER_STARK),
+                )
+                .clicked()
+                && data.ipc_connected
+            {
+                outbound.push(IpcRequest::PullOllamaModel {
+                    model: "qwen2.5vl:3b".to_owned(),
+                });
+            }
         });
     });
 

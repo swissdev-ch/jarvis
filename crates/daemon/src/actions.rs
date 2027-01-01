@@ -216,7 +216,11 @@ pub fn detect_live_news_query(prompt: &str) -> Option<String> {
 
 /// Detects natural-language requests to open a website, map, or search in the default browser.
 #[must_use]
-pub fn detect_browser_intent(prompt: &str, last_map_url: Option<&str>) -> Option<String> {
+pub fn detect_browser_intent(
+    prompt: &str,
+    last_map_url: Option<&str>,
+    last_map_city: Option<&str>,
+) -> Option<String> {
     let trimmed = prompt.trim();
     if let Some(rest) = trimmed.strip_prefix("/browse ") {
         let u = rest.trim();
@@ -225,13 +229,27 @@ pub fn detect_browser_intent(prompt: &str, last_map_url: Option<&str>) -> Option
         }
     }
     let lower = trimmed.to_lowercase();
-    let mentions_browser = lower.contains("im browser")
+
+    // Explicit negation guard: "nichts im Browser", "nicht im Browser", "kein Browser"
+    if lower.contains("nicht im browser")
+        || lower.contains("nichts im browser")
+        || lower.contains("kein browser")
+        || lower.contains("keinen browser")
+        || lower.contains("not in browser")
+        || lower.contains("not in the browser")
+    {
+        return None;
+    }
+
+    let explicit_in_browser = lower.contains("im browser")
         || lower.contains("browser öffnen")
         || lower.contains("in meinem browser")
+        || lower.contains("open in browser")
+        || lower.contains("in the browser");
+
+    let mentions_browser = explicit_in_browser
         || lower.contains("website öffnen")
         || lower.contains("webseite öffnen")
-        || lower.contains("open in browser")
-        || lower.contains("in the browser")
         || lower.contains("öffne http")
         || lower.contains("oeffne http")
         || lower.contains("öffne www.")
@@ -241,8 +259,10 @@ pub fn detect_browser_intent(prompt: &str, last_map_url: Option<&str>) -> Option
         || lower.contains("github.com")
         || lower.contains("wikipedia");
 
-    let wants_open = lower.contains("öffne")
+    let wants_open = explicit_in_browser
+        || lower.contains("öffne")
         || lower.contains("oeffne")
+        || lower.contains("fne ")
         || lower.contains("open")
         || lower.contains("starte")
         || lower.contains("zeig")
@@ -272,22 +292,29 @@ pub fn detect_browser_intent(prompt: &str, last_map_url: Option<&str>) -> Option
         }
     }
 
-    // 2. Map-in-browser request ("Öffne nun die Karte im Browser", "Öffne Karte von London im Browser")
+    // 2. Map-in-browser request (prioritize Google Maps when explicitly requested!)
+    let wants_google_maps = lower.contains("google maps")
+        || (lower.contains("google")
+            && (lower.contains("karte") || lower.contains("map") || last_map_city.is_some()));
+    if wants_google_maps {
+        if let Some(city) = crate::map_atlas::extract_map_city_intent(trimmed)
+            .or_else(|| last_map_city.map(str::to_owned))
+        {
+            let encoded: String = url::form_urlencoded::byte_serialize(city.as_bytes()).collect();
+            return Some(format!("https://www.google.com/maps/search/{encoded}"));
+        }
+        return Some("https://maps.google.com".to_owned());
+    }
+
     if lower.contains("karte") || lower.contains("map") || lower.contains("maps") {
         if let Some(city) = crate::map_atlas::extract_map_city_intent(trimmed) {
             let encoded: String = url::form_urlencoded::byte_serialize(city.as_bytes()).collect();
-            if lower.contains("google") {
-                return Some(format!("https://www.google.com/maps/search/{encoded}"));
-            }
             return Some(format!(
                 "https://www.openstreetmap.org/search?query={encoded}"
             ));
         }
         if let Some(prev_url) = last_map_url {
             return Some(prev_url.to_owned());
-        }
-        if lower.contains("google") {
-            return Some("https://maps.google.com".to_owned());
         }
         return Some("https://www.openstreetmap.org".to_owned());
     }
@@ -390,6 +417,90 @@ pub fn detect_desktop_control_intent(prompt: &str) -> Option<DesktopAction> {
         return Some(DesktopAction::MouseClick {
             x,
             y,
+            right_button: false,
+            double_click: false,
+        });
+    }
+
+    // Windows Settings & Windows Update direct system control (always HUD-approved!)
+    if lower.contains("windows update")
+        || lower.contains("windows-update")
+        || (lower.contains("einstellungen") && lower.contains("update"))
+    {
+        return Some(DesktopAction::OpenWindowsSettings {
+            uri: "ms-settings:windowsupdate".to_owned(),
+        });
+    }
+    if lower.contains("einstellungen") || lower.contains("windows settings") || lower.contains("systemeinstellungen") {
+        let uri = if lower.contains("wlan") || lower.contains("wifi") || lower.contains("netzwerk") {
+            "ms-settings:network-wifi"
+        } else if lower.contains("bluetooth") {
+            "ms-settings:bluetooth"
+        } else if lower.contains("bildschirm") || lower.contains("anzeige") || lower.contains("display") {
+            "ms-settings:display"
+        } else if lower.contains("sound") || lower.contains("ton") || lower.contains("audio") {
+            "ms-settings:sound"
+        } else if lower.contains("akku") || lower.contains("energie") || lower.contains("power") {
+            "ms-settings:powersleep"
+        } else if lower.contains("apps") {
+            "ms-settings:appsfeatures"
+        } else {
+            "ms-settings:"
+        };
+        return Some(DesktopAction::OpenWindowsSettings {
+            uri: uri.to_owned(),
+        });
+    }
+
+    // Natural mouse movement & clicking (always HUD-approved!)
+    if lower.contains("maus") || lower.contains("cursor") || lower.contains("mouse") {
+        let nums: Vec<i32> = trimmed
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect();
+        if nums.len() >= 2 && (lower.contains("bewege") || lower.contains("move") || lower.contains("nach")) {
+            return Some(DesktopAction::MouseMove {
+                x: nums[0],
+                y: nums[1],
+            });
+        }
+        if lower.contains("mitte") || lower.contains("center") {
+            let (w, h) = jarvis_tools_pc::primary_screen_size();
+            return Some(DesktopAction::MouseMove { x: w / 2, y: h / 2 });
+        }
+        if lower.contains("nach links") || lower.contains("move left") {
+            return Some(DesktopAction::MouseMoveRelative { dx: -220, dy: 0 });
+        }
+        if lower.contains("nach rechts") || lower.contains("move right") {
+            return Some(DesktopAction::MouseMoveRelative { dx: 220, dy: 0 });
+        }
+        if lower.contains("nach oben") || lower.contains("move up") {
+            return Some(DesktopAction::MouseMoveRelative { dx: 0, dy: -180 });
+        }
+        if lower.contains("nach unten") || lower.contains("move down") {
+            return Some(DesktopAction::MouseMoveRelative { dx: 0, dy: 180 });
+        }
+    }
+    if lower.contains("doppelklick") || lower.contains("double click") {
+        return Some(DesktopAction::MouseClick {
+            x: None,
+            y: None,
+            right_button: false,
+            double_click: true,
+        });
+    }
+    if lower.contains("rechtsklick") || lower.contains("right click") {
+        return Some(DesktopAction::MouseClick {
+            x: None,
+            y: None,
+            right_button: true,
+            double_click: false,
+        });
+    }
+    if lower.contains("klicke hier") || lower.contains("linksklick") || lower.contains("left click") {
+        return Some(DesktopAction::MouseClick {
+            x: None,
+            y: None,
             right_button: false,
             double_click: false,
         });
@@ -511,17 +622,40 @@ mod tests {
     #[test]
     fn detects_browser_and_news_intents() {
         assert_eq!(
-            detect_browser_intent("Öffne youtube im Browser", None).as_deref(),
+            detect_browser_intent("Öffne youtube im Browser", None, None).as_deref(),
             Some("https://www.youtube.com")
         );
         assert_eq!(
             detect_browser_intent(
                 "Öffne nun die Karte im Browser.",
-                Some("https://www.openstreetmap.org/#map=12/51.5074/-0.1278")
+                Some("https://www.openstreetmap.org/#map=12/51.5074/-0.1278"),
+                Some("London"),
             )
             .as_deref(),
             Some("https://www.openstreetmap.org/#map=12/51.5074/-0.1278")
         );
+        assert_eq!(
+            detect_browser_intent(
+                "Ich habe gesagt, du sollst es im Browser öffnen auf Google Maps.",
+                Some("https://www.openstreetmap.org/#map=12/51.5074/-0.1278"),
+                Some("London"),
+            )
+            .as_deref(),
+            Some("https://www.google.com/maps/search/London")
+        );
+        // Negation must NOT trigger browser open!
+        assert!(
+            detect_browser_intent(
+                "Hauseigene Einstellungen von Windows öffnen, nichts im Browser.",
+                None,
+                None,
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            detect_desktop_control_intent("Einstellungen öffnen und unter Updates schauen, ob ein neues Windows Update verfügbar ist."),
+            Some(DesktopAction::OpenWindowsSettings { ref uri }) if uri == "ms-settings:windowsupdate"
+        ));
         assert!(detect_live_news_query("Was sind die aktuellen News aus der Schweiz?").is_some());
         assert!(detect_screen_vision_intent("Was siehst du auf meinem Bildschirm?").is_some());
     }

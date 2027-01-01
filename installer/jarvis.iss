@@ -13,7 +13,7 @@
 #endif
 
 #define MyAppName "J.A.R.V.I.S."
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "SwissDev"
 #define MyAppURL "https://github.com/swissdev-ch/jarvis"
 #define MyAppExeName "jarvis-hud-ui.exe"

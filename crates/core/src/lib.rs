@@ -222,6 +222,34 @@ pub struct VisualOrbitNode {
     pub amber: bool,
 }
 
+/// In-app GitHub Release auto-updater state shared between daemon and HUD.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateStatusView {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub asset_name: Option<String>,
+    pub download_url: Option<String>,
+    pub sha256_digest: Option<String>,
+    pub status_message: String,
+    pub downloading: bool,
+}
+
+impl Default for UpdateStatusView {
+    fn default() -> Self {
+        Self {
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            latest_version: None,
+            update_available: false,
+            asset_name: None,
+            download_url: None,
+            sha256_digest: None,
+            status_message: "UP TO DATE".to_owned(),
+            downloading: false,
+        }
+    }
+}
+
 /// Sandboxed live-coded interactive HTML5/Canvas/SVG/WebGL Holo-Window payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveCanvasPayload {
@@ -507,6 +535,11 @@ pub enum IpcRequest {
         update_canvas_id: Option<String>,
         use_byok: bool,
     },
+    CheckForUpdates,
+    InstallLatestUpdate,
+    PullOllamaModel {
+        model: String,
+    },
     SaveByokConfig {
         preset: ByokProviderPreset,
         base_url: String,
@@ -564,6 +597,7 @@ pub enum IpcEvent {
         title: String,
         stage: String,
     },
+    UpdateStatus(UpdateStatusView),
     LanGpuUpdated(LanGpuConfigView),
     SessionCleared,
     TranscriptSubmitted {

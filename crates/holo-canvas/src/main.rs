@@ -13,8 +13,11 @@
 mod sandbox;
 
 use std::borrow::Cow;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use image::{ImageFormat, Rgba};
 
 use sandbox::{SandboxNetworkPolicy, wrap_in_stark_sandbox_shell};
 use tao::dpi::LogicalSize;
@@ -119,8 +122,8 @@ fn tile_cache_dir() -> PathBuf {
 }
 
 /// Strictly validates `/z/x/y.png` integer coordinates, serves from local disk cache if present,
-/// or fetches dark OLED map tiles via Rust (`CartoDB Dark Matter` -> `OpenStreetMap` fallback)
-/// with a compliant `User-Agent`, eliminating WebView2 `about:blank` 403 Referer blocks!
+/// or fetches real OpenStreetMap street tiles via Rust (zero API key, compliant `User-Agent`),
+/// transforms them into pure OLED `#000000` Stark Cyan/Amber pixels, and caches them locally!
 fn fetch_or_load_map_tile(
     client: &reqwest::blocking::Client,
     cache_dir: &Path,
@@ -140,33 +143,85 @@ fn fetch_or_load_map_tile(
         return empty_status(StatusCode::BAD_REQUEST);
     }
 
-    let cached_file = cache_dir.join(format!("dark_z{z}_x{x}_y{y}.png"));
+    let cached_file = cache_dir.join(format!("osm_stark_v2_z{z}_x{x}_y{y}.png"));
     if let Ok(bytes) = std::fs::read(&cached_file)
         && !bytes.is_empty()
     {
         return png_response(bytes);
     }
 
-    // Try CartoDB Dark Matter first (native OLED black + crisp cyan-tintable streets, never 403s!),
-    // then fall back to OpenStreetMap with compliant User-Agent.
-    let urls = [
-        format!("https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png"),
-        format!("https://b.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png"),
-        format!("https://tile.openstreetmap.org/{z}/{x}/{y}.png"),
-    ];
-    for url in urls {
-        if let Ok(resp) = client.get(&url).send()
-            && resp.status().is_success()
-            && let Ok(bytes) = resp.bytes()
-            && !bytes.is_empty()
-        {
-            let vec_bytes = bytes.to_vec();
-            let _ = std::fs::write(&cached_file, &vec_bytes);
-            return png_response(vec_bytes);
-        }
+    // 1. Real OpenStreetMap tiles (free, zero API key) -> pure-Rust Stark OLED dark-cyan filter!
+    let osm_url = format!("https://tile.openstreetmap.org/{z}/{x}/{y}.png");
+    if let Ok(resp) = client.get(&osm_url).send()
+        && resp.status().is_success()
+        && let Ok(raw_bytes) = resp.bytes()
+        && let Ok(styled) = stylize_osm_tile_to_stark_oled(&raw_bytes)
+    {
+        let _ = std::fs::write(&cached_file, &styled);
+        return png_response(styled);
+    }
+
+    // 2. Fallback: ArcGIS World Dark Gray Base (free, zero API key, note y/x order in ArcGIS)
+    let arcgis_url = format!(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"
+    );
+    if let Ok(resp) = client.get(&arcgis_url).send()
+        && resp.status().is_success()
+        && let Ok(bytes) = resp.bytes()
+        && !bytes.is_empty()
+    {
+        let vec_bytes = bytes.to_vec();
+        let _ = std::fs::write(&cached_file, &vec_bytes);
+        return png_response(vec_bytes);
     }
 
     empty_status(StatusCode::BAD_GATEWAY)
+}
+
+/// Converts a bright OpenStreetMap tile PNG into pure-black `#000000` OLED Stark Cyan/Amber.
+fn stylize_osm_tile_to_stark_oled(raw_png: &[u8]) -> Result<Vec<u8>, String> {
+    let mut img = image::load_from_memory(raw_png)
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
+    for px in img.pixels_mut() {
+        let [r, g, b, _] = px.0;
+        let rf = f32::from(r) / 255.0_f32;
+        let gf = f32::from(g) / 255.0_f32;
+        let bf = f32::from(b) / 255.0_f32;
+
+        if bf > rf + 0.10_f32 && bf > 0.65_f32 {
+            *px = Rgba([3, 30, 48, 255]);
+            continue;
+        }
+        let luma = 0.299_f32 * rf + 0.587_f32 * gf + 0.114_f32 * bf;
+        let inv = (1.0_f32 - luma).clamp(0.0_f32, 1.0_f32);
+        let sig = if inv < 0.13_f32 {
+            0.0_f32
+        } else {
+            ((inv - 0.13_f32) / 0.87_f32).powf(0.82_f32)
+        };
+        let is_highway = rf > 0.82_f32 && gf > 0.50_f32 && bf < 0.55_f32;
+        if is_highway {
+            *px = Rgba([
+                (sig * 248.0_f32).min(255.0_f32) as u8,
+                (sig * 174.0_f32).min(255.0_f32) as u8,
+                (sig * 42.0_f32).min(255.0_f32) as u8,
+                255,
+            ]);
+        } else {
+            *px = Rgba([
+                (sig * 56.0_f32).min(255.0_f32) as u8,
+                (sig * 217.0_f32).min(255.0_f32) as u8,
+                (sig * 255.0_f32).min(255.0_f32) as u8,
+                255,
+            ]);
+        }
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 fn png_response(bytes: Vec<u8>) -> Response<Cow<'static, [u8]>> {

@@ -7,12 +7,13 @@
 #>
 
 param(
-    [string]$Model = "qwen3:8b"
+    [string]$Model = "qwen3:8b",
+    [string]$VisionModel = "qwen2.5vl:3b"
 )
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== J.A.R.V.I.S. Local AI Setup (Ollama + $Model) ===" -ForegroundColor Cyan
+Write-Host "=== J.A.R.V.I.S. Local AI Setup (Ollama + $Model + Vision $VisionModel) ===" -ForegroundColor Cyan
 
 if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
     Write-Host "[INFO] Ollama not found — installing Ollama via winget..." -ForegroundColor Yellow
@@ -27,7 +28,9 @@ if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
 }
 
 if (Get-Command ollama -ErrorAction SilentlyContinue) {
-    Write-Host "[PULL] Downloading local model '$Model' (offline use)..." -ForegroundColor Cyan
+    Write-Host "[PULL] Downloading local chat model '$Model' (offline use)..." -ForegroundColor Cyan
     ollama pull $Model
-    Write-Host "[OK] Local model '$Model' ready for offline J.A.R.V.I.S. operation!" -ForegroundColor Green
+    Write-Host "[PULL] Downloading local Screen Vision model '$VisionModel' (offline screen awareness)..." -ForegroundColor Cyan
+    ollama pull $VisionModel
+    Write-Host "[OK] Local models '$Model' + '$VisionModel' ready for offline J.A.R.V.I.S. operation!" -ForegroundColor Green
 }
