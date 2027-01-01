@@ -274,9 +274,9 @@ pub fn build_interactive_osm_map_html(
   #map-wrap:active {{ cursor:grabbing; }}
   #tile-layer {{
     position:absolute; inset:0;
-    filter: invert(100%) hue-rotate(185deg) brightness(0.92) contrast(1.22) saturate(1.45);
+    filter: sepia(35%) hue-rotate(158deg) saturate(2.3) contrast(1.22) brightness(1.08);
   }}
-  .tile {{ position:absolute; width:256px; height:256px; user-select:none; pointer-events:none; }}
+  .tile {{ position:absolute; width:256px; height:256px; user-select:none; pointer-events:none; background:#000000; }}
   #hud-canvas {{ position:absolute; inset:0; pointer-events:none; }}
   #controls {{
     position:fixed; bottom:16px; left:16px; z-index:20;
@@ -366,7 +366,9 @@ pub fn build_interactive_osm_map_html(
           img = document.createElement('img');
           img.className = 'tile';
           img.draggable = false;
-          img.src = `https://tile.openstreetmap.org/${{zoom}}/${{wrapTx}}/${{ty}}.png`;
+          img.alt = '';
+          img.onerror = () => {{ img.style.visibility = 'hidden'; }};
+          img.src = `http://jarvistile.localhost/${{zoom}}/${{wrapTx}}/${{ty}}.png`;
           tileLayer.appendChild(img);
           tileCache.set(key, img);
         }}

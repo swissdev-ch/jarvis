@@ -279,6 +279,7 @@ impl LocalOllamaProvider {
     ) -> Result<u64, InferenceError> {
         let started = Instant::now();
         let url = self.base_url.join("api/chat")?;
+        let is_thinking_only = is_thinking_only_model(&request.model);
         let payload = OllamaChatRequest {
             model: &request.model,
             messages: request
@@ -291,7 +292,12 @@ impl LocalOllamaProvider {
                 })
                 .collect(),
             stream: true,
-            think: if request.fast_mode_no_think {
+            // Thinking-only checkpoints (e.g. `qwen3:4b` Thinking-2507, `deepseek-r1`) ignore
+            // `think: false` and dump their raw English monologue into `message.content` unless
+            // `think: true` separates `message.thinking` from `message.content`!
+            think: if is_thinking_only {
+                Some(true)
+            } else if request.fast_mode_no_think {
                 Some(false)
             } else {
                 None
@@ -301,6 +307,8 @@ impl LocalOllamaProvider {
                 num_ctx: request.num_ctx.max(4096),
                 num_predict: request.max_tokens,
                 temperature: request.temperature,
+                repeat_penalty: 1.18_f32,
+                repeat_last_n: 128,
             },
         };
 
@@ -394,6 +402,8 @@ struct OllamaOptions {
     num_ctx: u32,
     num_predict: u32,
     temperature: f32,
+    repeat_penalty: f32,
+    repeat_last_n: i32,
 }
 
 #[derive(Serialize)]
@@ -625,29 +635,53 @@ pub fn is_vision_model(model_id: &str) -> bool {
         || lower.contains("gemma3")
 }
 
+/// Returns `true` if a model checkpoint forces `<think>` reasoning even when `think: false`
+/// is requested (for example Ollama's `qwen3:4b` Thinking-2507 build or `deepseek-r1`).
+/// For these models we MUST pass `think: true` so Ollama isolates `message.thinking` away
+/// from `message.content` instead of leaking English reasoning into chat & TTS.
+#[must_use]
+pub fn is_thinking_only_model(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("qwen3:4b")
+        || lower.contains("thinking")
+        || lower.contains("deepseek-r1")
+        || lower.contains("qwq")
+}
+
 /// Picks the best interactive local chat model.
-/// On laptop CPU/iGPU (`prefer_fast_laptop = true`), prefers crisp `:4b`/`:3b` models for 2-3x faster speed;
-/// on Gaming-PC GPU (`prefer_fast_laptop = false`), prefers larger `:8b`/`:14b`/`:7b` models.
+/// Prefers clean non-thinking-forced models (`qwen3:8b`, `gemma3:4b`, `llama3.2:3b`, `qwen2.5`)
+/// that honor `think: false` cleanly, placing thinking-only models (`qwen3:4b`) last.
 #[must_use]
 pub fn pick_best_chat_model(models: &[String], prefer_fast_laptop: bool) -> Option<String> {
     let chat_models: Vec<&String> = models.iter().filter(|m| !is_embedding_model(m)).collect();
     if chat_models.is_empty() {
         return None;
     }
-    let order: &[&str] = if prefer_fast_laptop {
-        &[":4b", ":3b", ":8b", ":7b"]
+    let clean_models: Vec<&String> = chat_models
+        .iter()
+        .copied()
+        .filter(|m| !is_thinking_only_model(m))
+        .collect();
+    let pool = if clean_models.is_empty() {
+        &chat_models
     } else {
-        &[":14b", ":8b", ":7b", ":4b"]
+        &clean_models
+    };
+
+    let order: &[&str] = if prefer_fast_laptop {
+        &["gemma3:4b", "llama3.2:3b", "qwen2.5:7b", "qwen3:8b", ":8b", ":7b", ":3b", ":14b"]
+    } else {
+        &["qwen3:14b", "qwen3:8b", ":14b", ":8b", ":7b", ":4b"]
     };
     for preferred in order {
-        if let Some(found) = chat_models
+        if let Some(found) = pool
             .iter()
             .find(|m| m.to_ascii_lowercase().contains(preferred))
         {
             return Some((*found).clone());
         }
     }
-    chat_models.first().map(|m| (*m).clone())
+    pool.first().map(|m| (*m).clone())
 }
 
 #[cfg(test)]
@@ -695,9 +729,10 @@ mod tests {
             "qwen3:8b".to_owned(),
             "qwen3:4b".to_owned(),
         ];
+        // On laptop, prefers clean `qwen3:8b` over thinking-forced `qwen3:4b`!
         assert_eq!(
             pick_best_chat_model(&models, true).as_deref(),
-            Some("qwen3:4b")
+            Some("qwen3:8b")
         );
         assert_eq!(
             pick_best_chat_model(&models, false).as_deref(),

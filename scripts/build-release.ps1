@@ -3,7 +3,7 @@
 .SYNOPSIS
     Builds optimized Windows Release executables (`jarvis-hud-ui.exe` + `jarvis-daemon.exe`
     + `jarvis-holo-canvas.exe`) for AMD/Intel (`x64`) or ARM64 (`arm64`), creates a portable
-    ZIP, and compiles the interactive Inno Setup installer (`JARVIS-Setup-0.3.0-win-<arch>.exe`)
+    ZIP, and compiles the interactive Inno Setup installer (`JARVIS-Setup-0.4.0-win-<arch>.exe`)
     when ISCC is available.
 #>
 
@@ -46,7 +46,7 @@ if ($IncludeModelsInPortable -and (Test-Path (Join-Path $ProjectRoot "models")))
     Copy-Item -Path (Join-Path $ProjectRoot "models") -Destination (Join-Path $StageDir "models") -Recurse -Force
 }
 
-$ZipPath = Join-Path $DistDir "JARVIS-0.3.0-win-$Arch-portable.zip"
+$ZipPath = Join-Path $DistDir "JARVIS-0.4.0-win-$Arch-portable.zip"
 Remove-Item -Path $ZipPath -Force -ErrorAction SilentlyContinue
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -Force
 Write-Host "[OK] Portable bundle created: $ZipPath" -ForegroundColor Green
@@ -62,7 +62,7 @@ $Iscc = $IsccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($Iscc) {
     & $Iscc "/DArch=$Arch" (Join-Path $ProjectRoot "installer\jarvis.iss")
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed for $Arch." }
-    Write-Host "[OK] Windows Installer built: $DistDir\JARVIS-Setup-0.3.0-win-$Arch.exe" -ForegroundColor Green
+    Write-Host "[OK] Windows Installer built: $DistDir\JARVIS-Setup-0.4.0-win-$Arch.exe" -ForegroundColor Green
 } else {
     Write-Host "[INFO] Inno Setup 6 (ISCC.exe) not found locally. GitHub Actions builds x64 + ARM64 installers automatically on tag push (v*)." -ForegroundColor Yellow
 }

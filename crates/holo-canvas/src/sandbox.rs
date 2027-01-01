@@ -25,7 +25,7 @@ impl SandboxNetworkPolicy {
                 "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
             }
             Self::OsmTilesOnly => {
-                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https://*.tile.openstreetmap.org data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src http://jarvistile.localhost https://jarvistile.localhost jarvistile: data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
             }
         }
     }

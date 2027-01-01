@@ -46,8 +46,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::actions::{
-    LlmDirective, build_news_visual, detect_browser_intent, detect_desktop_control_intent,
-    detect_live_news_query, detect_screen_vision_intent, extract_llm_directives, strip_think_tags,
+    LlmDirective, StreamDisplayFilter, build_news_visual, detect_browser_intent,
+    detect_desktop_control_intent, detect_live_news_query, detect_screen_vision_intent,
+    extract_llm_directives, strip_think_tags,
 };
 use crate::live_canvas::{
     LIVE_CANVAS_SYSTEM_PROMPT, LIVE_CANVAS_UPDATE_SYSTEM_PROMPT, LiveCanvasIntent,
@@ -61,17 +62,32 @@ const AUDIT_HMAC_SECRET_NAME: &str = "audit_log_hmac_key_v1";
 const SESSION_HISTORY_KEY: &str = "__jarvis_session_history_v1";
 const MAX_HISTORY_MESSAGES: usize = 48;
 
-const SYSTEM_PROMPT_JARVIS: &str = "\
-You are J.A.R.V.I.S., a calm, concise, local-first technical AI assistant (inspired by Iron Man) running on the user's workstation. \
-Respond directly in the user's language (German or English). Use no emojis and no filler. \
-Remember previous turns in this conversation carefully. \
-You can trigger real HUD actions by placing ONE directive tag on its own line at the very end of your reply when helpful:
-- Live-code ANY custom animated/interactive HTML5 Canvas/SVG/3D visualization, simulation, diagram, calculator, physics scene, or UI in a brand-new sandboxed OLED window: [[LIVE_CANVAS:<detailed visual specification>]]
-- Open a real interactive map: [[OPEN_MAP:CityName]]
-- Open a website in the browser (operator approves): [[OPEN_BROWSER:https://example.com]]
-- Project a quick structured OLED telemetry briefing: [[VISUAL:{\"title\":\"...\",\"subtitle\":\"...\",\"summary\":\"...\",\"bars\":[{\"label\":\"A\",\"value\":80,\"max_value\":100,\"unit\":\"%\"}],\"orbits\":[{\"label\":\"CORE\",\"radius_norm\":0.5,\"speed\":0.8,\"amber\":false}],\"bullets\":[\"point 1\"],\"browser_url\":null}]]
-- Control the laptop (always requires HUD approval): [[PC_ACTION:{\"LaunchApp\":{\"app_id\":\"calc\"}}]] or [[PC_ACTION:{\"KeyCombo\":{\"combo\":\"vol_up\"}}]]
-Never claim you executed an action unless it was actually approved.";
+const SYSTEM_PROMPT_JARVIS_DE: &str = "\
+Du bist J.A.R.V.I.S., ein präziser, ruhiger KI-Assistent (inspiriert von Iron Man) auf dem PC des Nutzers. \
+Antworte immer direkt, klar, knapp und auf Deutsch (oder in der Sprache des Nutzers). \
+Keine Emojis, kein Selbstgespräch, keine englischen Zwischenkommentare. Merke dir frühere Nachrichten im Verlauf. \
+Wenn sinnvoll, kannst du am Ende deiner Antwort genau EIN Aktions-Tag auf einer eigenen Zeile setzen:\n\
+- Interaktive Animation, Simulation, Grafik oder Werkzeug live in einem neuen OLED-Fenster coden: [[LIVE_CANVAS:<Beschreibung>]]\n\
+- Echte Karte anzeigen: [[OPEN_MAP:<Stadt>]]\n\
+- Website im Browser öffnen (Nutzer bestätigt im HUD): [[OPEN_BROWSER:https://...]]\n\
+Behaupte niemals, eine Aktion ausgeführt zu haben, wenn sie nicht bestätigt wurde.";
+
+const SYSTEM_PROMPT_JARVIS_EN: &str = "\
+You are J.A.R.V.I.S., a calm, concise, local-first technical AI assistant (inspired by Iron Man). \
+Respond directly and concisely in English (or the user's language). No emojis, no filler, no meta-commentary. \
+Remember previous turns carefully. \
+When helpful, place ONE directive tag on its own line at the end of your reply:\n\
+- Live-code any custom animated/interactive HTML5 Canvas/SVG visualization in a new OLED window: [[LIVE_CANVAS:<description>]]\n\
+- Open a real interactive map: [[OPEN_MAP:<City>]]\n\
+- Open a website in the browser (operator approves): [[OPEN_BROWSER:https://...]]\n\
+Never claim you executed an action unless it was approved.";
+
+fn system_prompt_for(lang: LanguageMode) -> &'static str {
+    match lang {
+        LanguageMode::English => SYSTEM_PROMPT_JARVIS_EN,
+        LanguageMode::German | LanguageMode::AutoBilingual => SYSTEM_PROMPT_JARVIS_DE,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedByokMeta {
@@ -169,6 +185,7 @@ struct DaemonInner {
     lan_gpu_reachable: bool,
     active_backend_label: String,
     active_live_canvas: Option<ActiveLiveCanvas>,
+    last_map_url: Option<String>,
     history: Vec<ChatMessage>,
 }
 
@@ -280,9 +297,10 @@ impl DaemonEngine {
         let active_backend_label = active_provider.backend_label().to_owned();
 
         // Restore encrypted session conversation history from vault so context survives restarts!
+        let voice_profile = VoiceProfile::default();
         let mut history = vec![ChatMessage::text(
             "system",
-            SYSTEM_PROMPT_JARVIS.to_owned(),
+            system_prompt_for(voice_profile.language).to_owned(),
             SensitivityLabel::CloudAllowed,
         )];
         if let Ok(all) = memory.export_all().await
@@ -294,7 +312,6 @@ impl DaemonEngine {
 
         let network_mode = NetworkMode::OfflineLocked;
         let state = AssistantState::OfflineLocked;
-        let voice_profile = VoiceProfile::default();
         let mut telemetry = TelemetryCollector::new();
         let snap = telemetry.sample(&active_model, None, network_mode, state, 0.0);
 
@@ -336,6 +353,7 @@ impl DaemonEngine {
                 lan_gpu_reachable,
                 active_backend_label,
                 active_live_canvas: None,
+                last_map_url: None,
                 history,
             }),
             laptop_provider,
@@ -714,6 +732,11 @@ impl DaemonEngine {
                 let (tts_enabled, code) = {
                     let mut guard = self.inner.lock().await;
                     guard.voice_profile.language = parsed;
+                    if let Some(sys) = guard.history.first_mut()
+                        && sys.role == "system"
+                    {
+                        sys.content = system_prompt_for(parsed).to_owned();
+                    }
                     (
                         guard.voice_profile.tts_enabled,
                         language_mode_code(parsed).to_owned(),
@@ -1201,8 +1224,9 @@ impl DaemonEngine {
             return;
         };
 
+        let lang = self.inner.lock().await.voice_profile.language;
         let messages = vec![
-            ChatMessage::text("system", SYSTEM_PROMPT_JARVIS.to_owned(), SensitivityLabel::LocalOnly),
+            ChatMessage::text("system", system_prompt_for(lang).to_owned(), SensitivityLabel::LocalOnly),
             ChatMessage {
                 role: "user".to_owned(),
                 content: prompt,
@@ -1261,8 +1285,9 @@ impl DaemonEngine {
             return;
         }
 
-        // 3. Natural-language Browser launch ("Öffne youtube im Browser")
-        if let Some(url) = detect_browser_intent(trimmed) {
+        // 3. Natural-language Browser launch ("Öffne youtube im Browser", "Öffne nun die Karte im Browser")
+        let last_map_url = self.inner.lock().await.last_map_url.clone();
+        if let Some(url) = detect_browser_intent(trimmed, last_map_url.as_deref()) {
             self.queue_desktop_action(DesktopAction::OpenBrowser { url: url.clone() }, None)
                 .await;
             self.reply_instant_and_speak(
@@ -1442,7 +1467,7 @@ impl DaemonEngine {
         let req = InferenceRequest {
             model: model.clone(),
             messages,
-            max_tokens: 1536,
+            max_tokens: 768,
             temperature: 0.4,
             network_mode: mode,
             fast_mode_no_think,
@@ -1455,17 +1480,22 @@ impl DaemonEngine {
 
             let voice_profile = engine.inner.lock().await.voice_profile.clone();
             let mut sentence_acc = SentenceAccumulator::default();
+            let mut display_filter = StreamDisplayFilter::default();
             let mut full_reply = String::new();
             let mut speaking_started = false;
 
             while let Some(delta) = rx.recv().await {
                 full_reply.push_str(&delta.chunk);
-                // Don't read structured `[[...]]` action tags aloud!
-                if voice_profile.tts_enabled
-                    && !delta.chunk.is_empty()
-                    && !full_reply.contains("[[")
-                {
-                    for s in sentence_acc.push_chunk(&delta.chunk) {
+                let visible = if delta.done {
+                    let mut v = display_filter.push(&delta.chunk);
+                    v.push_str(&display_filter.finish());
+                    v
+                } else {
+                    display_filter.push(&delta.chunk)
+                };
+
+                if voice_profile.tts_enabled && !visible.is_empty() {
+                    for s in sentence_acc.push_chunk(&visible) {
                         if !speaking_started {
                             speaking_started = true;
                             engine.transition_state(AssistantState::Speaking).await;
@@ -1477,16 +1507,17 @@ impl DaemonEngine {
                     let mut guard = engine.inner.lock().await;
                     guard.last_latency_ms = Some(lat);
                 }
-                let _ = engine.events.send(IpcEvent::AssistantDelta {
-                    turn_id,
-                    chunk: delta.chunk,
-                    done: delta.done,
-                    latency_ms: delta.latency_ms,
-                });
+                if !visible.is_empty() || delta.done {
+                    let _ = engine.events.send(IpcEvent::AssistantDelta {
+                        turn_id,
+                        chunk: visible,
+                        done: delta.done,
+                        latency_ms: delta.latency_ms,
+                    });
+                }
             }
 
             if voice_profile.tts_enabled
-                && !full_reply.contains("[[")
                 && let Some(tail) = sentence_acc.flush_remaining()
             {
                 if !speaking_started {
@@ -2074,6 +2105,10 @@ impl DaemonEngine {
         let cache_dir = self.data_dir.join("map_tiles");
         match crate::map_atlas::resolve_city_map(query, zoom, mode, &cache_dir).await {
             Some(payload) => {
+                {
+                    let mut guard = self.inner.lock().await;
+                    guard.last_map_url = Some(payload.openstreetmap_url.clone());
+                }
                 let has_real_tiles = payload.tile_png_path.is_some();
                 let title = format!(
                     "J.A.R.V.I.S. // MAP: {}, {}",
@@ -2444,7 +2479,7 @@ impl DaemonEngine {
         let cloud_memories = self.memory.search(&prompt, 4, false).await.unwrap_or_default();
         let mut messages = vec![ChatMessage::text(
             "system",
-            SYSTEM_PROMPT_JARVIS.to_owned(),
+            system_prompt_for(voice_profile.language).to_owned(),
             SensitivityLabel::CloudAllowed,
         )];
         if !cloud_memories.is_empty() {

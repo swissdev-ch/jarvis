@@ -291,7 +291,12 @@ pub fn extract_map_city_intent(prompt: &str) -> Option<String> {
     ] {
         if let Some(pos) = lower.find(marker) {
             let after = &lower[pos + marker.len()..];
-            let cleaned = after
+            let stripped = after
+                .replace("im browser", "")
+                .replace("in meinem browser", "")
+                .replace("in the browser", "")
+                .replace("in browser", "");
+            let cleaned = stripped
                 .trim()
                 .trim_end_matches(['.', '!', '?', ',', ';', '"'])
                 .trim();

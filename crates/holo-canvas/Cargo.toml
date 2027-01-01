@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 image.workspace = true
 regex.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
 tao.workspace = true
 wry.workspace = true
 

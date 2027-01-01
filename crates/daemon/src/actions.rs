@@ -3,6 +3,106 @@
 use jarvis_core::{DynamicVisualScene, VisualBarItem, VisualOrbitNode};
 use jarvis_tools_pc::DesktopAction;
 
+/// Streaming filter that removes `<think>...</think>` reasoning blocks and `[[DIRECTIVE:...]]`
+/// action tags in real time BEFORE tokens reach the HUD transcript or TTS synthesizer.
+#[derive(Debug, Default)]
+pub struct StreamDisplayFilter {
+    pending: String,
+    in_think: bool,
+    in_directive: bool,
+}
+
+impl StreamDisplayFilter {
+    /// Consumes a raw streaming chunk and returns only clean user-visible text.
+    pub fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        let mut out = String::new();
+
+        loop {
+            if self.in_think {
+                if let Some(end) = self.pending.find("</think>") {
+                    self.pending.drain(..end + "</think>".len());
+                    self.in_think = false;
+                } else {
+                    keep_tail(&mut self.pending, 8);
+                    break;
+                }
+            } else if self.in_directive {
+                if let Some(end) = self.pending.find("]]") {
+                    self.pending.drain(..end + 2);
+                    self.in_directive = false;
+                } else {
+                    keep_tail(&mut self.pending, 2);
+                    break;
+                }
+            } else {
+                let think_pos = self.pending.find("<think>");
+                let dir_pos = self.pending.find("[[");
+                match (think_pos, dir_pos) {
+                    (Some(t), Some(d)) if t <= d => {
+                        out.push_str(&self.pending[..t]);
+                        self.pending.drain(..t + "<think>".len());
+                        self.in_think = true;
+                    }
+                    (Some(_), Some(d)) | (None, Some(d)) => {
+                        out.push_str(&self.pending[..d]);
+                        self.pending.drain(..d + 2);
+                        self.in_directive = true;
+                    }
+                    (Some(t), None) => {
+                        out.push_str(&self.pending[..t]);
+                        self.pending.drain(..t + "<think>".len());
+                        self.in_think = true;
+                    }
+                    (None, None) => {
+                        // Hold back up to 7 trailing bytes in case `<think>` or `[[` is split across chunks.
+                        let safe = safe_prefix_len(&self.pending, 7);
+                        if safe > 0 {
+                            out.push_str(&self.pending[..safe]);
+                            self.pending.drain(..safe);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Flushes any trailing clean text when the stream completes.
+    pub fn finish(&mut self) -> String {
+        if self.in_think || self.in_directive {
+            self.pending.clear();
+            return String::new();
+        }
+        std::mem::take(&mut self.pending)
+    }
+}
+
+fn safe_prefix_len(s: &str, hold_back: usize) -> usize {
+    if s.len() <= hold_back {
+        return 0;
+    }
+    let mut idx = s.len() - hold_back;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn keep_tail(s: &mut String, tail_bytes: usize) {
+    if s.len() <= tail_bytes {
+        return;
+    }
+    let mut cut = s.len() - tail_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if cut > 0 {
+        s.drain(..cut);
+    }
+}
+
 /// Strips `<think>...</think>` internal reasoning tags so history and HUD stay clean & compact.
 #[must_use]
 pub fn strip_think_tags(raw: &str) -> String {
@@ -114,9 +214,9 @@ pub fn detect_live_news_query(prompt: &str) -> Option<String> {
     None
 }
 
-/// Detects natural-language requests to open a website in the default browser.
+/// Detects natural-language requests to open a website, map, or search in the default browser.
 #[must_use]
-pub fn detect_browser_intent(prompt: &str) -> Option<String> {
+pub fn detect_browser_intent(prompt: &str, last_map_url: Option<&str>) -> Option<String> {
     let trimmed = prompt.trim();
     if let Some(rest) = trimmed.strip_prefix("/browse ") {
         let u = rest.trim();
@@ -127,13 +227,16 @@ pub fn detect_browser_intent(prompt: &str) -> Option<String> {
     let lower = trimmed.to_lowercase();
     let mentions_browser = lower.contains("im browser")
         || lower.contains("browser öffnen")
+        || lower.contains("in meinem browser")
         || lower.contains("website öffnen")
         || lower.contains("webseite öffnen")
         || lower.contains("open in browser")
+        || lower.contains("in the browser")
         || lower.contains("öffne http")
         || lower.contains("oeffne http")
         || lower.contains("öffne www.")
         || lower.contains("youtube")
+        || lower.contains("google maps")
         || lower.contains("google.com")
         || lower.contains("github.com")
         || lower.contains("wikipedia");
@@ -142,13 +245,15 @@ pub fn detect_browser_intent(prompt: &str) -> Option<String> {
         || lower.contains("oeffne")
         || lower.contains("open")
         || lower.contains("starte")
-        || lower.contains("zeig");
+        || lower.contains("zeig")
+        || lower.contains("mach")
+        || lower.contains("aufmachen");
 
     if !(mentions_browser && wants_open) {
         return None;
     }
 
-    // Look for explicit URL or domain token
+    // 1. Explicit URL or domain token in prompt
     for token in trimmed.split_whitespace() {
         let clean = token.trim_matches(['"', '\'', '(', ')', ',', '.', '!', '?']);
         let tl = clean.to_ascii_lowercase();
@@ -167,15 +272,61 @@ pub fn detect_browser_intent(prompt: &str) -> Option<String> {
         }
     }
 
-    // Common shortcut sites
-    if lower.contains("youtube") {
-        return Some("https://www.youtube.com".to_owned());
+    // 2. Map-in-browser request ("Öffne nun die Karte im Browser", "Öffne Karte von London im Browser")
+    if lower.contains("karte") || lower.contains("map") || lower.contains("maps") {
+        if let Some(city) = crate::map_atlas::extract_map_city_intent(trimmed) {
+            let encoded: String = url::form_urlencoded::byte_serialize(city.as_bytes()).collect();
+            if lower.contains("google") {
+                return Some(format!("https://www.google.com/maps/search/{encoded}"));
+            }
+            return Some(format!(
+                "https://www.openstreetmap.org/search?query={encoded}"
+            ));
+        }
+        if let Some(prev_url) = last_map_url {
+            return Some(prev_url.to_owned());
+        }
+        if lower.contains("google") {
+            return Some("https://maps.google.com".to_owned());
+        }
+        return Some("https://www.openstreetmap.org".to_owned());
     }
-    if lower.contains("wikipedia") {
-        return Some("https://de.wikipedia.org".to_owned());
+
+    // 3. Common shortcut websites
+    for (kw, url) in [
+        ("youtube", "https://www.youtube.com"),
+        ("wikipedia", "https://de.wikipedia.org"),
+        ("github", "https://github.com/swissdev-ch/jarvis"),
+        ("google", "https://www.google.com"),
+        ("srf", "https://www.srf.ch"),
+        ("tagesschau", "https://www.tagesschau.de"),
+        ("wetter", "https://www.meteoschweiz.admin.ch"),
+        ("reddit", "https://www.reddit.com"),
+        ("amazon", "https://www.amazon.de"),
+        ("spotify", "https://open.spotify.com"),
+        ("twitch", "https://www.twitch.tv"),
+        ("news", "https://news.google.com/?hl=de&gl=CH"),
+    ] {
+        if lower.contains(kw) {
+            return Some(url.to_owned());
+        }
     }
-    if lower.contains("github") {
-        return Some("https://github.com/swissdev-ch/jarvis".to_owned());
+
+    // 4. Generic "Öffne <X> im Browser" -> open clean search query in default browser
+    let query = lower
+        .replace("öffne", "")
+        .replace("oeffne", "")
+        .replace("nun", "")
+        .replace("bitte", "")
+        .replace("im browser", "")
+        .replace("in meinem browser", "")
+        .replace("open in browser", "")
+        .replace("in the browser", "")
+        .trim_matches([' ', '.', '!', '?', ',', '"'])
+        .to_owned();
+    if !query.is_empty() {
+        let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+        return Some(format!("https://duckduckgo.com/?q={encoded}"));
     }
     None
 }
@@ -360,10 +511,34 @@ mod tests {
     #[test]
     fn detects_browser_and_news_intents() {
         assert_eq!(
-            detect_browser_intent("Öffne youtube im Browser").as_deref(),
+            detect_browser_intent("Öffne youtube im Browser", None).as_deref(),
             Some("https://www.youtube.com")
+        );
+        assert_eq!(
+            detect_browser_intent(
+                "Öffne nun die Karte im Browser.",
+                Some("https://www.openstreetmap.org/#map=12/51.5074/-0.1278")
+            )
+            .as_deref(),
+            Some("https://www.openstreetmap.org/#map=12/51.5074/-0.1278")
         );
         assert!(detect_live_news_query("Was sind die aktuellen News aus der Schweiz?").is_some());
         assert!(detect_screen_vision_intent("Was siehst du auf meinem Bildschirm?").is_some());
+    }
+
+    #[test]
+    fn stream_display_filter_suppresses_split_think_and_directive_tags() {
+        let mut f = StreamDisplayFilter::default();
+        let mut out = String::new();
+        for chunk in [
+            "<thi",
+            "nk>internal english thought</th",
+            "ink>Guten Abend, Sir. [[OPEN_",
+            "MAP:London]]",
+        ] {
+            out.push_str(&f.push(chunk));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out.trim(), "Guten Abend, Sir.");
     }
 }

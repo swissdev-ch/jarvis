@@ -58,11 +58,11 @@ impl LocalTtsController {
 
     /// Enqueues a single sentence for immediate low-latency offline playback.
     pub fn speak_sentence(&self, text: String, profile: VoiceProfile) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
+        let cleaned = sanitize_for_tts(&text);
+        if !cleaned.is_empty() {
             self.stop_flag.store(false, Ordering::Release);
             let _ = self.tx.send(TtsCommand::Speak {
-                text: trimmed.to_owned(),
+                text: cleaned,
                 profile,
             });
         }
@@ -268,6 +268,42 @@ fn run_tts_worker(
             }
         }
     }
+}
+
+/// Strips markdown formatting, URLs, `<think>` blocks, and `[[DIRECTIVE:...]]` tags
+/// before passing text to local Piper/SAPI TTS so speech stays clean and natural.
+#[must_use]
+pub fn sanitize_for_tts(raw: &str) -> String {
+    let mut s = raw.to_owned();
+    // Remove any remaining <think>...</think>
+    while let Some(start) = s.find("<think>") {
+        if let Some(end_rel) = s[start..].find("</think>") {
+            s.drain(start..start + end_rel + "</think>".len());
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    // Remove structured [[...]] action directives
+    while let Some(start) = s.find("[[") {
+        if let Some(end_rel) = s[start..].find("]]") {
+            s.drain(start..start + end_rel + 2);
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    // Strip URLs so TTS does not spell out "https Doppelpunkt Schrägstrich..."
+    let words: Vec<&str> = s
+        .split_whitespace()
+        .filter(|w| !w.starts_with("http://") && !w.starts_with("https://"))
+        .collect();
+    let joined = words.join(" ");
+    let cleaned: String = joined
+        .chars()
+        .filter(|&c| !matches!(c, '*' | '`' | '#' | '_' | '~' | '[' | ']'))
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Lightweight offline DE/EN detector for `LanguageMode::AutoBilingual`.

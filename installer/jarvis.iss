@@ -13,7 +13,7 @@
 #endif
 
 #define MyAppName "J.A.R.V.I.S."
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "SwissDev"
 #define MyAppURL "https://github.com/swissdev-ch/jarvis"
 #define MyAppExeName "jarvis-hud-ui.exe"
@@ -63,7 +63,7 @@ Name: "custom"; Description: "Benutzerdefinierte Installation"; Flags: iscustom
 [Components]
 Name: "core"; Description: "J.A.R.V.I.S. Core (OLED HUD + Zero-Trust Daemon)"; Types: full byok custom; Flags: fixed
 Name: "voice"; Description: "Offline-Sprachsteuerung & neurale Stimmen (Whisper Large-v3-Turbo + Piper DE/EN)"; Types: full byok
-Name: "local_llm"; Description: "Lokale KI-Modelle auf diesem PC nutzen (Ollama + schnelles qwen3:4b)"; Types: full
+Name: "local_llm"; Description: "Lokale KI-Modelle auf diesem PC nutzen (Ollama + qwen3:8b)"; Types: full
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -88,7 +88,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\setup-local-voice.ps1"""; Components: voice; StatusMsg: "Installiere Offline-Spracherkennung (Whisper) und neurale Stimmen (Piper)..."; Flags: waituntilterminated
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\setup-local-llm.ps1"""; Components: local_llm; StatusMsg: "Richte lokale KI-Engine (Ollama + qwen3:4b) ein..."; Flags: waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\setup-local-llm.ps1"""; Components: local_llm; StatusMsg: "Richte lokale KI-Engine (Ollama + qwen3:8b) ein..."; Flags: waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]

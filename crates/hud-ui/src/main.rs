@@ -894,40 +894,45 @@ impl eframe::App for JarvisHudApp {
                             );
                         }
 
-                        // Full, cleanly wrapped & scrollable subtitle below the core (zero truncation!)
+                        // Full, cleanly wrapped & scrollable subtitle below the core (uses full remaining height!)
                         if let Some(last) = self
                             .transcript
                             .iter()
                             .rev()
                             .find(|e| e.speaker == "J.A.R.V.I.S.")
                         {
-                            let box_w = avail.x.min(780.0_f32);
-                            let box_h = (avail.y - ring_size - top_pad - 36.0_f32).max(90.0_f32);
-                            let left_pad = ((avail.x - box_w) * 0.5_f32).max(16.0_f32);
                             ui.add_space(16.0_f32);
-                            ui.horizontal(|ui| {
-                                ui.add_space(left_pad);
-                                ui.vertical(|ui| {
-                                    ui.set_width(box_w);
+                            let rem = ui.available_rect_before_wrap();
+                            let box_w = (rem.width() - 32.0_f32).clamp(320.0_f32, 980.0_f32);
+                            let left = rem.center().x - box_w * 0.5_f32;
+                            let sub_rect = egui::Rect::from_min_max(
+                                egui::pos2(left, rem.top()),
+                                egui::pos2(left + box_w, (rem.bottom() - 16.0_f32).max(rem.top() + 80.0_f32)),
+                            );
+                            ui.allocate_new_ui(
+                                egui::UiBuilder::new()
+                                    .max_rect(sub_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                                |ui| {
                                     egui::ScrollArea::vertical()
                                         .id_salt("voice_core_full_subtitle")
-                                        .max_height(box_h)
+                                        .auto_shrink([false, false])
                                         .stick_to_bottom(true)
                                         .show(ui, |ui| {
                                             ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(&last.text)
                                                         .monospace()
-                                                        .size(12.0_f32)
+                                                        .size(12.5_f32)
                                                         .color(Color32::from_rgba_unmultiplied(
-                                                            0xE2, 0xF7, 0xFF, 220,
+                                                            0xE2, 0xF7, 0xFF, 230,
                                                         )),
                                                 )
                                                 .wrap(),
                                             );
                                         });
-                                });
-                            });
+                                },
+                            );
                         }
                     });
 
@@ -1288,12 +1293,14 @@ impl eframe::App for JarvisHudApp {
                     });
                 });
 
-            // Spacious pure-OLED central stage: Floating Core + Clean Neural Stream
+            // Spacious pure-OLED central stage: Floating Core + Full-Height Scrollable Neural Stream
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(OLED_BLACK).inner_margin(14))
                 .show(ctx, |ui| {
                     let avail = ui.available_size();
-                    let ring_size = (avail.y * 0.52_f32).min(avail.x * 0.48_f32).clamp(210.0_f32, 340.0_f32);
+                    let ring_size = (avail.y * 0.34_f32)
+                        .min(avail.x * 0.36_f32)
+                        .clamp(160.0_f32, 260.0_f32);
 
                     ui.vertical_centered(|ui| {
                         draw_jarvis_core(
@@ -1332,17 +1339,24 @@ impl eframe::App for JarvisHudApp {
                         );
                     });
 
-                    ui.add_space(10.0_f32);
+                    ui.add_space(12.0_f32);
 
-                    // Clean centered neural stream (max 780px wide, no heavy box clutter)
-                    let stream_w = avail.x.min(780.0_f32);
-                    let left_pad = ((avail.x - stream_w) * 0.5_f32).max(0.0_f32);
-                    ui.horizontal(|ui| {
-                        ui.add_space(left_pad);
-                        ui.vertical(|ui| {
-                            ui.set_width(stream_w);
+                    // Full-height centered neural stream (uses ALL remaining vertical space!)
+                    let rem = ui.available_rect_before_wrap();
+                    let stream_w = (rem.width() - 24.0_f32).clamp(320.0_f32, 1080.0_f32);
+                    let left = rem.center().x - stream_w * 0.5_f32;
+                    let stream_rect = egui::Rect::from_min_max(
+                        egui::pos2(left, rem.top()),
+                        egui::pos2(left + stream_w, (rem.bottom() - 4.0_f32).max(rem.top() + 120.0_f32)),
+                    );
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(stream_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                        |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt("minimal_transcript_scroll")
+                                .auto_shrink([false, false])
                                 .stick_to_bottom(true)
                                 .show(ui, |ui| {
                                     for entry in &self.transcript {
@@ -1363,17 +1377,20 @@ impl eframe::App for JarvisHudApp {
                                                 );
                                             }
                                         });
-                                        ui.label(
-                                            egui::RichText::new(&entry.text)
-                                                .monospace()
-                                                .size(11.5_f32)
-                                                .color(TEXT_HUD),
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&entry.text)
+                                                    .monospace()
+                                                    .size(12.0_f32)
+                                                    .color(TEXT_HUD),
+                                            )
+                                            .wrap(),
                                         );
-                                        ui.add_space(8.0_f32);
+                                        ui.add_space(10.0_f32);
                                     }
                                 });
-                        });
-                    });
+                        },
+                    );
                 });
         }
 
